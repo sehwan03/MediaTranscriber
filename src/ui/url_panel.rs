@@ -15,6 +15,10 @@ use crate::url::{Browser, UrlAuth, UrlVideo};
 const ROW_H: f32 = 56.0;
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
+    if state.url_ui.browser.open {
+        super::browser_panel::show(ui, state);
+        return;
+    }
     ytdlp_banner(ui, state);
     input_card(ui, state);
     ui.add_space(12.0);
@@ -75,9 +79,10 @@ fn input_card(ui: &mut egui::Ui, state: &mut AppState) {
         theme::card_title(ui, "영상 주소", None);
         ui.horizontal(|ui| {
             let btn_w = 104.0;
+            let browser_w = if state.url_ui.browser.alive { 176.0 } else { 128.0 };
             let edit = egui::TextEdit::singleline(&mut state.url_ui.input)
                 .hint_text("https://…")
-                .desired_width(ui.available_width() - btn_w - 8.0)
+                .desired_width(ui.available_width() - btn_w - browser_w - 16.0)
                 .margin(vec2(10.0, 7.0));
             let resp = ui.add_enabled(!running, edit);
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -97,10 +102,28 @@ fn input_card(ui: &mut egui::Ui, state: &mut AppState) {
                     state.url_ui.discover_requested = true;
                 }
             }
+            open_browser_button(ui, state, browser_w, !running);
         });
         ui.add_space(8.0);
         auth_row(ui, state, !running);
     });
+}
+
+/// 「브라우저로 열기」: 로그인한 뒤 재생해야 영상이 나오는 페이지를 앱 안 브라우저로 연다
+fn open_browser_button(ui: &mut egui::Ui, state: &mut AppState, width: f32, enabled: bool) {
+    let b = &mut state.url_ui.browser;
+    let (label, tip) = if b.alive {
+        ("브라우저로 돌아가기", "열어 둔 브라우저로 돌아갑니다 (로그인 상태 유지)")
+    } else {
+        ("브라우저로 열기", "로그인한 뒤 재생해야 하는 강의 영상은 앱 안 브라우저에서 재생하면 찾을 수 있습니다")
+    };
+    if ui.add_enabled(enabled, egui::Button::new(label).min_size(vec2(width, 32.0))).on_hover_text(tip).clicked() {
+        b.open = true;
+        // 이미 열려 있으면 보던 페이지 그대로 (다른 주소는 브라우저 주소창에서 이동)
+        if !b.alive {
+            b.address = super::browser_panel::normalize_address(&state.url_ui.input).unwrap_or_default();
+        }
+    }
 }
 
 fn auth_row(ui: &mut egui::Ui, state: &mut AppState, enabled: bool) {

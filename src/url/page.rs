@@ -21,6 +21,12 @@ pub const MAX_MEDIA: usize = 20;
 /// 강의가 아닌 플레이어 부속 영상 (커먼즈 플레이어 인트로 등)
 const IGNORED_MEDIA: &[&str] = &["/uniplayer/intro.mp4", "/uniplayer/preloader.mp4"];
 
+/// 강의가 아닌 플레이어 부속 영상인지 (`path`: 주소의 경로 부분)
+pub fn is_ignored_media(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    IGNORED_MEDIA.iter().any(|m| lower.ends_with(m))
+}
+
 /// DRM·보안 플레이어 표시 (이런 페이지는 우회하지 않고 안내만 한다)
 const DRM_MARKERS: &[(&str, &str)] = &[
     ("kollus.com", "Kollus"),
@@ -153,7 +159,7 @@ pub fn find_media_urls(html: &str, base: &Url) -> Vec<Url> {
             let start = text[..hit].rfind(is_boundary).map_or(0, |b| b + 1);
             let end = pos + text[pos..].find(is_boundary).unwrap_or(text.len() - pos);
             if let Some(u) = resolve(&text[start..end], base)
-                && !IGNORED_MEDIA.iter().any(|m| u.path().to_ascii_lowercase().ends_with(m))
+                && !is_ignored_media(u.path())
                 && !out.contains(&u)
             {
                 out.push(u);

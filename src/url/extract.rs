@@ -282,16 +282,18 @@ fn direct_extract(
     emit: &mut dyn FnMut(f32),
 ) -> Result<(), UrlError> {
     let url = super::safety::validate_url(&direct.url)?;
-    let referer = super::safety::validate_url(&direct.referer)?; // 공백·개행 불가 → 헤더 주입 방지
-    tracing::info!(media = %redact_url(&url), "미디어 주소에서 직접 오디오 추출");
+    // 허용한 헤더만, 줄바꿈 없는 값만 (헤더 주입 방지). 쿠키 값은 로그에 남기지 않는다.
+    let headers = direct.header_block();
+    tracing::info!(media = %redact_url(&url), browser = direct.browser, "미디어 주소에서 직접 오디오 추출");
     let mut f = ffmpeg.ffmpeg_command();
     f.args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"])
         // 네트워크 프로토콜만 허용 (file:, 하위 프로세스 등 차단)
         .args(["-protocol_whitelist", "http,https,tcp,tls,crypto"])
-        .args(["-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10"])
-        .arg("-headers")
-        .arg(format!("Referer: {referer}\r\n"))
-        .arg("-i")
+        .args(["-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10"]);
+    if !headers.is_empty() {
+        f.arg("-headers").arg(&headers);
+    }
+    f.arg("-i")
         .arg(&url)
         .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
         .args(["-progress", "pipe:1", "-f", "wav"])
@@ -313,13 +315,21 @@ fn direct_extract(
         return Err(UrlError::Cancelled);
     }
     if !fstatus?.success() {
-        let line = last_line(&fstderr);
-        if line.contains("403") || line.contains("401") {
-            return Err(UrlError::AuthRequired(line));
-        }
-        return Err(UrlError::Extract(line));
+        return Err(direct_error(direct, last_line(&fstderr)));
     }
     Ok(())
+}
+
+/// FFmpeg 가 직접 주소를 읽다 실패했을 때의 오류. 브라우저에서 잡은 주소는 대개 만료 때문이다.
+pub(super) fn direct_error(direct: &super::ytdlp::DirectMedia, line: String) -> UrlError {
+    let has = |codes: &[&str]| codes.iter().any(|c| line.contains(c));
+    if direct.browser && has(&["401", "403", "404", "410"]) {
+        UrlError::BrowserExpired
+    } else if has(&["401", "403"]) {
+        UrlError::AuthRequired(line)
+    } else {
+        UrlError::Extract(line)
+    }
 }
 
 /// `body` 를 실행하는 동안 취소 요청을 감시하다가, 요청되면 `pids` 프로세스를 모두 끝낸다.
@@ -346,7 +356,7 @@ pub(super) fn watch_cancel<R>(pids: &[u32], cancel: &AtomicBool, body: impl FnOn
 }
 
 /// ffmpeg `-progress pipe:1` 출력에서 진행률(0~1)을 읽는다. 전체 길이를 모르면 보고하지 않는다.
-fn read_ffmpeg_progress(stdout: impl Read, total_us: Option<f64>, emit: &mut dyn FnMut(f32)) {
+pub(super) fn read_ffmpeg_progress(stdout: impl Read, total_us: Option<f64>, emit: &mut dyn FnMut(f32)) {
     let mut last = -1.0f32;
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };

@@ -112,6 +112,44 @@ pub struct UrlUi {
     pub ytdlp_check_requested: bool,
     pub ytdlp_install: Option<FfmpegInstall>,
     pub ytdlp_install_requested: bool,
+    pub browser: BrowserUi,
+}
+
+/// 앱 안 브라우저 화면 상태. 실제 WebView 는 앱(`MediaTranscriberApp`)이 갖고, 화면은 요청만 남긴다.
+#[derive(Default)]
+pub struct BrowserUi {
+    /// 브라우저 화면을 보이는 중
+    pub open: bool,
+    /// WebView 가 만들어져 있음 (숨겨도 로그인 상태 유지). 앱이 매 프레임 갱신한다.
+    pub alive: bool,
+    /// 이번 프레임에 브라우저를 놓을 자리 (화면이 정하고 앱이 읽는다)
+    pub rect: Option<egui::Rect>,
+    pub address: String,
+    /// 주소창에 마지막으로 반영한 페이지 주소
+    pub shown_url: String,
+    pub commands: Vec<BrowserCommand>,
+    /// WebView 이벤트가 채우는 감지 목록
+    pub captured: Arc<std::sync::Mutex<crate::browser::capture::CaptureState>>,
+    /// WebView2 를 쓸 수 없을 때 이유
+    pub error: Option<String>,
+    /// 「목록에 추가」: 감지한 영상을 URL 목록으로 (길이 확인 등은 백그라운드에서)
+    pub add_requested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserCommand {
+    Navigate(String),
+    Back,
+    Forward,
+    Reload,
+    /// 브라우저를 닫고 로그인 정보·감지 목록을 지운다
+    Close,
+}
+
+impl BrowserUi {
+    pub fn captured(&self) -> std::sync::MutexGuard<'_, crate::browser::capture::CaptureState> {
+        self.captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl UrlUi {
@@ -355,6 +393,7 @@ impl AppState {
                 ytdlp_check_requested: true,
                 ytdlp_install: None,
                 ytdlp_install_requested: false,
+                browser: BrowserUi::default(),
             },
             system: None,
             system_refresh_requested: false,
@@ -907,6 +946,13 @@ impl AppState {
         for video in videos {
             let key = PathBuf::from(video.key());
             if video.unsupported_reason().is_some() || self.known_paths.contains(&key) {
+                // 브라우저에서 다시 재생해 새로 잡은 주소면, 아직 시작 전·실패한 항목의 주소·헤더를 새것으로 바꾼다
+                if video.unsupported_reason().is_none()
+                    && video.direct.as_ref().is_some_and(|d| d.browser)
+                    && let Some(existing) = self.files.iter_mut().find(|f| f.path == key && Self::is_startable(f))
+                {
+                    existing.url = Some(video);
+                }
                 skipped += 1;
                 continue;
             }

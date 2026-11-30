@@ -11,6 +11,8 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
 - **URL 변환**: 강의·영상 페이지 · m3u8(HLS) · MP4 직접 주소 등 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 지원 사이트에서
   영상을 찾아 목록으로 보여주고, **사용자가 고른 영상만** 오디오를 받아 변환 (영상 전체를 저장하지 않음).
   yt-dlp 가 모르는 대학 강의 플레이어(Xinics 커먼즈) 페이지도 플레이어 설정에서 영상을 찾아 처리
+- **앱 안 브라우저**: 로그인한 뒤 재생해야 영상 주소가 나오는 페이지(학교 LMS 등)는 앱 창 안의 브라우저에서
+  로그인·재생하면, 재생할 때 나가는 영상 요청(MP4 · HLS 등)을 감지해 URL 변환 목록에 넣음
 - **영상 다운로드** (선택 기능, 설정에서 켜기): URL 변환에서 고른 영상을 최고 화질(가장 좋은 영상 + 가장 좋은 소리, 재인코딩 없음)로 mp4 또는 mkv 저장
 - **Local**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 기반, 인터넷 없이 동작 (모델 Tiny / Base / Small / Medium)
 - **Cloud**: OpenAI (`gpt-transcribe` 등) 또는 Google Gemini (`gemini-3.5-flash-lite` 등), 본인 API Key 사용
@@ -31,7 +33,7 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
 설치 프로그램 무결성은 Releases 의 `SHA256SUMS.txt` 와 비교해 확인할 수 있습니다.
 
 ```powershell
-Get-FileHash .\MediaTranscriber-Setup-0.2.0.exe -Algorithm SHA256
+Get-FileHash .\MediaTranscriber-Setup-0.3.0.exe -Algorithm SHA256
 ```
 
 ## 사용법
@@ -52,6 +54,19 @@ Get-FileHash .\MediaTranscriber-Setup-0.2.0.exe -Algorithm SHA256
 4. 오디오만 받아 16 kHz mono WAV 로 바꾼 뒤 기존 Local / Cloud 인식으로 변환하고, TXT 이름은 영상 제목을 씁니다.
    임시 오디오는 성공 · 실패 · 취소 · 종료 시 모두 지워집니다.
 
+### 앱 안 브라우저 (로그인 후 재생되는 강의)
+
+「영상 찾기」로 찾지 못하는 강의는 이 방법을 씁니다.
+
+1. 주소 칸 옆 「브라우저로 열기」 → 왼쪽 영역이 브라우저로 바뀝니다 (Microsoft Edge WebView2 사용)
+2. 브라우저에서 로그인한 뒤 강의 영상을 **재생**합니다. 재생해야 영상 요청이 나가므로 감지됩니다.
+3. 아래쪽에 「감지된 영상 n개」가 나오면 「목록에 추가」 → 찾은 영상 목록에서 골라 변환하거나 저장
+   - 「목록으로」는 브라우저를 숨기기만 하고(로그인 유지), 「닫기」는 로그인 정보와 감지 목록을 지웁니다.
+   - 강의 영상 주소는 잠시 뒤 만료될 수 있습니다. 만료 안내가 나오면 브라우저에서 다시 재생하고 「목록에 추가」를 누른 뒤 다시 변환하세요.
+   - 유튜브처럼 조각으로만 재생되는 사이트는 「이 페이지 주소로 찾기」를 누르세요.
+
+WebView2 런타임은 Windows 11 과 대부분의 Windows 10 에 기본으로 들어 있습니다. 없으면 앱이 설치 주소를 안내합니다.
+
 본인에게 접근 권한이 있는 영상에만 사용하세요. DRM 으로 보호된 영상은 처리하지 않으며 접근 제한을 우회하지 않습니다.
 
 ## 개인정보와 보안
@@ -65,7 +80,11 @@ Get-FileHash .\MediaTranscriber-Setup-0.2.0.exe -Algorithm SHA256
   또한 무료 등급은 EEA·영국·스위스 사용자 대상 서비스에 사용할 수 없습니다
   ([약관](https://ai.google.dev/gemini-api/terms)). 민감한 내용은 Local 모드를 사용하세요.
 - 로그에는 API Key 와 인식 텍스트를 남기지 않습니다.
-- **URL 변환**: 쿠키·로그인 정보는 앱이 읽거나 저장하지 않습니다 (브라우저 이름 또는 cookies.txt **경로**만 설정에 저장하고 yt-dlp 에 넘김).
+- **URL 변환**: 설치된 브라우저의 쿠키·로그인 정보는 앱이 읽거나 저장하지 않습니다 (브라우저 이름 또는 cookies.txt **경로**만 설정에 저장하고 yt-dlp 에 넘김).
+- **앱 안 브라우저**: InPrivate 모드로 열려 로그인 정보는 창이 열려 있는 동안 메모리에만 있고, 닫거나 앱을 끄면 사라집니다.
+  감지한 영상 요청에서 Cookie · Referer · User-Agent · Origin 헤더만 메모리에 두고 FFmpeg 에 넘깁니다 (줄바꿈이 든 값은 버림).
+  이 값은 설정·로그·파일에 남기지 않습니다. 다만 FFmpeg 실행 인자로 넘기므로 실행 중에는 같은 사용자 권한의 프로그램이 볼 수 있습니다.
+  새 창은 같은 창에서 열고, 파일 다운로드와 http/https 밖의 주소는 막습니다. DRM 재생을 요청한 페이지의 영상은 처리하지 않습니다.
   로그 · 오류 메시지의 주소는 `?` 뒤(토큰·서명)를 지워 기록합니다. 외부 프로그램은 셸 없이 인자를 분리해 실행하고,
   주소는 항상 `--` 뒤에 두어 옵션으로 해석될 수 없게 합니다. http/https 주소만 받습니다.
 
@@ -106,6 +125,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 src/
 ├── app/             GUI 상태와 화면 조립
+├── browser/         앱 안 브라우저 (WebView2): 영상 요청 감지 · 헤더 정리
 ├── ui/              파일 · 작업 목록 · 결과 · 설정 패널
 ├── config/          설정 (settings.json), API Key 보관 (secret.rs)
 ├── media/           FFmpeg 탐색 · 검사 · 디코딩 · 자동 설치

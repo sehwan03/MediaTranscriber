@@ -80,7 +80,7 @@ impl UrlAuth {
 }
 
 /// 탐색으로 찾은 영상 하나.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UrlVideo {
     /// 사용자가 입력한 페이지/영상 주소 (다시 받을 때 사용)
     pub source_url: String,
@@ -128,15 +128,72 @@ impl RequestOpts {
 }
 
 /// FFmpeg 가 직접 읽는 미디어 주소와, 플레이어 페이지에서 재생할 때 브라우저가 보내는 Referer
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq, Default)]
 pub struct DirectMedia {
     pub url: String,
     pub referer: String,
+    /// 앱 안 브라우저에서 잡은 요청 헤더 (Cookie · User-Agent · Origin).
+    /// 메모리에만 두고 로그·설정 파일에 남기지 않는다.
+    pub headers: Vec<(String, String)>,
+    /// 앱 안 브라우저에서 잡은 미디어 (주소가 금방 만료될 수 있다)
+    pub browser: bool,
+}
+
+impl DirectMedia {
+    pub fn new(url: impl Into<String>, referer: impl Into<String>) -> Self {
+        Self { url: url.into(), referer: referer.into(), ..Self::default() }
+    }
+
+    /// FFmpeg/ffprobe `-headers` 값 (Referer + 브라우저 헤더). 안전하지 않은 값은 빠진다.
+    ///
+    /// 참고: 프로세스 인자로 넘기므로 실행 중에는 같은 사용자 권한의 프로그램이 명령줄에서 볼 수 있다.
+    /// 로그·파일에는 남기지 않으며, 작업이 끝나면 프로세스와 함께 사라진다.
+    pub fn header_block(&self) -> String {
+        let mut all = vec![("Referer".to_owned(), self.referer.clone())];
+        all.extend(self.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("referer")).cloned());
+        super::safety::ffmpeg_header_block(&all)
+    }
+}
+
+/// 쿠키 등이 로그에 찍히지 않도록 주소는 쿼리를 지우고 헤더는 이름만 보인다
+impl std::fmt::Debug for DirectMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectMedia")
+            .field("url", &super::safety::redact_url(&self.url))
+            .field("referer", &super::safety::redact_url(&self.referer))
+            .field("headers", &self.headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
+            .field("browser", &self.browser)
+            .finish()
+    }
+}
+
+/// 서명 토큰이 로그에 찍히지 않도록 주소는 쿼리를 지워서 보인다
+impl std::fmt::Debug for UrlVideo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = super::safety::redact_url;
+        f.debug_struct("UrlVideo")
+            .field("source_url", &redact(&self.source_url))
+            .field("playlist_index", &self.playlist_index)
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field("duration", &self.duration)
+            .field("ext", &self.ext)
+            .field("has_video", &self.has_video)
+            .field("drm", &self.drm)
+            .field("extractor", &self.extractor)
+            .field("media_url", &self.media_url.as_deref().map(redact))
+            .field("direct", &self.direct)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UrlVideo {
     /// 목록 중복 방지용 키
     pub fn key(&self) -> String {
+        // 브라우저에서 잡은 미디어는 서명 쿼리가 바뀌어도 같은 영상이다
+        if let Some(d) = self.direct.as_ref().filter(|d| d.browser) {
+            return format!("browser:{}", super::safety::redact_url(&d.url));
+        }
         format!("url:{}#{}", self.source_url, self.playlist_index.unwrap_or(0))
     }
 
@@ -172,6 +229,8 @@ pub enum UrlError {
     AuthRequired(String),
     #[error("DRM·보안 플레이어로 보호된 영상이라 처리할 수 없습니다")]
     Drm,
+    #[error("영상 주소가 만료되었거나 접근이 거부되었습니다. 브라우저 창에서 영상을 다시 재생한 뒤 「목록에 추가」를 눌러 다시 시도하세요")]
+    BrowserExpired,
     #[error("시간 초과: 응답이 너무 오래 걸립니다")]
     Timeout,
     #[error("영상을 받지 못했습니다: {0}")]
@@ -491,9 +550,12 @@ pub fn fill_missing_durations(videos: &mut [UrlVideo], tools: &crate::media::Ffm
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let referer = v.direct.as_ref().map(|d| d.referer.clone()).or_else(|| v.request.referer.clone());
+        let headers = match &v.direct {
+            Some(d) => d.header_block(),
+            None => super::safety::ffmpeg_header_block(&v.request.referer.iter().map(|r| ("Referer".to_owned(), r.clone())).collect::<Vec<_>>()),
+        };
         if let Some(url) = v.media_url.clone() {
-            v.duration = tools.probe_url_duration(&url, referer.as_deref());
+            v.duration = tools.probe_url_duration(&url, &headers);
         }
     }
 }

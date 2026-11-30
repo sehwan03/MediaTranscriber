@@ -66,7 +66,7 @@ pub fn from_page(
         drm: false,
         extractor: "Xinics".to_owned(),
         media_url: Some(media.clone()),
-        direct: Some(DirectMedia { url: media, referer }),
+        direct: Some(DirectMedia::new(media, referer)),
         request: Default::default(),
     }]))
 }

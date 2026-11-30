@@ -70,6 +70,47 @@ pub fn redact_text(text: &str) -> String {
         .join(" ")
 }
 
+/// 앱 안 브라우저에서 잡은 요청 헤더 중 외부 도구(FFmpeg)에 넘기는 것. 나머지는 버린다.
+pub const FORWARD_HEADERS: &[&str] = &["Cookie", "Referer", "User-Agent", "Origin"];
+
+/// HTTP 헤더 줄 끝
+pub const CRLF: &str = "\r\n";
+
+/// 헤더 값 최대 길이
+const MAX_HEADER_VALUE: usize = 8 * 1024;
+
+/// 허용 목록의 헤더이고 값이 안전하면 (표준 이름, 값). 줄바꿈·제어 문자가 든 값은 거부한다 (헤더 주입 방지).
+pub fn clean_header(name: &str, value: &str) -> Option<(&'static str, String)> {
+    let canonical = FORWARD_HEADERS.iter().find(|h| h.eq_ignore_ascii_case(name.trim()))?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_HEADER_VALUE || value.chars().any(char::is_control) {
+        return None;
+    }
+    // 주소가 들어가는 헤더는 주소 검증도 통과해야 한다
+    if matches!(*canonical, "Referer" | "Origin") && validate_url(value).is_err() {
+        return None;
+    }
+    Some((canonical, value.to_owned()))
+}
+
+/// FFmpeg/ffprobe `-headers` 값 (`Name: value` + CRLF …). 안전하지 않은 헤더는 빠지고, 같은 이름은 처음 것만 쓴다.
+pub fn ffmpeg_header_block(headers: &[(String, String)]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    for (name, value) in headers {
+        if let Some((name, value)) = clean_header(name, value)
+            && !seen.contains(&name)
+        {
+            seen.push(name);
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(&value);
+            out.push_str(CRLF);
+        }
+    }
+    out
+}
+
 /// 결과 파일 이름으로 쓸 수 있게 영상 제목을 정리한다 (Windows 금지 문자 제거, 길이 제한).
 pub fn safe_file_stem(title: &str) -> String {
     const FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];

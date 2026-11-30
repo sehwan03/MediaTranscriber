@@ -1,6 +1,6 @@
 [package]
 name = "media-transcriber"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "MediaTranscriber - 음성 및 동영상 텍스트 추출 프로그램"
 license = "MIT OR Apache-2.0"
@@ -44,6 +44,9 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "d
 # API Key 선택적 저장: Windows 자격 증명 관리자 (CredWriteW/CredReadW/CredDeleteW)
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Graphics_Dxgi"] }
+# 앱 안 브라우저 (WebView2): 로그인 후 재생되는 영상 요청을 감지
+wry = "0.58.2"
+webview2-com = "0.39.1"
 
 # whisper.cpp(C++)는 debug 빌드에서도 최적화해야 테스트/개발 실행 속도가 현실적이다.
 [profile.dev.package.whisper-rs-sys]

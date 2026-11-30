@@ -43,6 +43,9 @@ pub struct MediaTranscriberApp {
     download_jobs: Option<Sender<DownloadJob>>,
     download_tx: Sender<DownloadEvent>,
     download_rx: Receiver<DownloadEvent>,
+    /// 앱 안 브라우저 (WebView2). 화면 상태는 `state.url_ui.browser`.
+    #[cfg(windows)]
+    browser: Option<crate::browser::BrowserView>,
 }
 
 struct DownloadJob {
@@ -153,6 +156,8 @@ impl MediaTranscriberApp {
             download_jobs: None,
             download_tx,
             download_rx,
+            #[cfg(windows)]
+            browser: None,
         };
         // 최초 실행 시 하드웨어 검사 (백그라운드)
         app.collect_system_info(&cc.egui_ctx);
@@ -299,6 +304,35 @@ impl MediaTranscriberApp {
             });
         }
 
+        // 앱 안 브라우저에서 감지한 영상을 목록으로 (HLS 정리·길이 확인은 백그라운드에서)
+        let u = &mut self.state.url_ui;
+        if std::mem::take(&mut u.browser.add_requested) && !matches!(u.discovery, Discovery::Running { .. }) {
+            let mut videos = u.browser.captured().to_videos();
+            if !videos.is_empty() {
+                u.browser.open = false;
+                let cancel = Arc::new(AtomicBool::new(false));
+                u.discovery = Discovery::Running { cancel: Arc::clone(&cancel) };
+                self.discover_gen += 1;
+                let generation = self.discover_gen;
+                let ffmpeg_dir = self.state.settings.ffmpeg_dir.clone();
+                tracing::info!(count = videos.len(), "앱 안 브라우저에서 감지한 영상을 목록에 추가");
+                self.spawn_url_thread(ctx, "browser-add", move || {
+                    crate::browser::capture::refine_hls(&mut videos, &cancel);
+                    if let Ok(tools) = crate::media::FfmpegTools::locate(ffmpeg_dir.as_deref()) {
+                        crate::url::fill_missing_durations(&mut videos, &tools, &cancel);
+                    }
+                    let result = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        Err(UrlError::Cancelled)
+                    } else if videos.is_empty() {
+                        Err(UrlError::NoVideos)
+                    } else {
+                        Ok(videos)
+                    };
+                    UrlEvent::Discovered { generation, result }
+                });
+            }
+        }
+
         let u = &mut self.state.url_ui;
         if std::mem::take(&mut u.discover_requested) && !matches!(u.discovery, Discovery::Running { .. }) {
             let url = u.input.trim().to_owned();
@@ -333,6 +367,74 @@ impl MediaTranscriberApp {
                 }
                 UrlEvent::Discovered { generation, result }
             });
+        }
+    }
+
+    /// 앱 안 브라우저: 만들기·자리 맞추기·숨기기·명령 처리
+    #[cfg(windows)]
+    fn sync_browser(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        use crate::app::BrowserCommand;
+        // 다른 화면이거나 동의 창이 떠 있으면 숨긴다 (WebView 는 egui 위에 그려지므로)
+        let visible_here = self.state.view == View::Main
+            && self.state.input_mode == crate::app::InputMode::Url
+            && self.state.consent_pending.is_none();
+        let b = &mut self.state.url_ui.browser;
+        let rect = b.rect.take().filter(|_| visible_here && b.open);
+        let commands = std::mem::take(&mut b.commands);
+        if commands.contains(&BrowserCommand::Close) {
+            self.browser = None; // WebView 가 사라지며 InPrivate 세션(쿠키)도 사라진다
+            b.captured().clear();
+            b.open = false;
+            b.alive = false;
+            b.address.clear();
+            b.shown_url.clear();
+            return;
+        }
+        if self.browser.is_none() && b.error.is_none() && let Some(rect) = rect {
+            let created = crate::browser::runtime_version()
+                .map_err(|_| "이 PC에 Microsoft Edge WebView2 런타임이 없습니다. 아래 주소에서 설치한 뒤 다시 시도하세요.".to_owned())
+                .and_then(|_| crate::browser::BrowserView::create(frame, ctx, &b.address, std::sync::Arc::clone(&b.captured), rect));
+            match created {
+                Ok(view) => self.browser = Some(view),
+                Err(e) => {
+                    tracing::warn!(error = %e, "앱 안 브라우저를 열 수 없음");
+                    b.error = Some(e);
+                }
+            }
+        }
+        let Some(view) = self.browser.as_mut() else {
+            b.alive = false;
+            return;
+        };
+        b.alive = true;
+        match rect {
+            Some(rect) => {
+                view.set_bounds(rect, ctx.pixels_per_point());
+                view.set_visible(true);
+                // 브라우저 밖(앱 화면)을 누르면 키보드 입력을 앱으로 돌려받는다
+                if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))) {
+                    view.focus_app();
+                }
+            }
+            None => view.set_visible(false),
+        }
+        let pending = b.captured().pending_nav.take();
+        for command in commands.into_iter().chain(pending.map(BrowserCommand::Navigate)) {
+            match command {
+                BrowserCommand::Navigate(url) => view.navigate(&url),
+                BrowserCommand::Back => view.back(),
+                BrowserCommand::Forward => view.forward(),
+                BrowserCommand::Reload => view.reload(),
+                BrowserCommand::Close => {}
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_browser(&mut self, _frame: &eframe::Frame, _ctx: &egui::Context) {
+        let b = &mut self.state.url_ui.browser;
+        if b.open && b.error.is_none() {
+            b.error = Some("앱 안 브라우저는 Windows 에서만 지원합니다.".to_owned());
         }
     }
 
@@ -602,7 +704,7 @@ impl MediaTranscriberApp {
 }
 
 impl eframe::App for MediaTranscriberApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.handle_dropped_files(ui.ctx());
         self.sync_media_worker();
         self.sync_workers();
@@ -655,6 +757,7 @@ impl eframe::App for MediaTranscriberApp {
         self.sync_system(ui.ctx());
         self.sync_ffmpeg_install(ui.ctx());
         self.sync_url(ui.ctx());
+        self.sync_browser(frame, ui.ctx());
         self.sync_downloads(ui.ctx());
         self.state.persist_settings_if_changed();
     }

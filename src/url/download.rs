@@ -40,6 +40,9 @@ pub fn download_video(
 ) -> Result<PathBuf, UrlError> {
     std::fs::create_dir_all(out_dir)?;
     let work = TempDir::new_in(temp_root, "url")?;
+    if let Some(direct) = video.direct.as_ref().filter(|d| d.browser) {
+        return copy_direct(ffmpeg, video, direct, out_dir, &work, cancel, &mut on_progress);
+    }
 
     // 직접 주소면 그 주소를, 아니면 탐색했던 주소를 yt-dlp 에 넘긴다
     let (url, referer, index) = match &video.direct {
@@ -140,6 +143,71 @@ pub fn download_video(
     move_file(&file, &dest)?;
     on_progress(DownloadStage::Downloading, 1.0);
     tracing::info!(ext = %ext, "영상 받기 완료");
+    Ok(dest)
+}
+
+/// 앱 안 브라우저에서 잡은 주소: 브라우저가 보낸 헤더로 FFmpeg 가 받아 재인코딩 없이 저장한다.
+/// HLS 목록이면 FFmpeg 가 가장 좋은 영상·오디오를 골라 하나의 파일로 합친다.
+fn copy_direct(
+    ffmpeg: &FfmpegTools,
+    video: &UrlVideo,
+    direct: &super::ytdlp::DirectMedia,
+    out_dir: &Path,
+    work: &TempDir,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(DownloadStage, f32),
+) -> Result<PathBuf, UrlError> {
+    let url = validate_url(&direct.url)?;
+    let ext = match (video.has_video, video.ext.as_str()) {
+        (true, "webm") => "webm",
+        (true, _) => "mp4",
+        (false, "mp3") => "mp3",
+        (false, _) => "m4a",
+    };
+    tracing::info!(media = %redact_url(&url), ext, "브라우저에서 잡은 영상 저장 시작");
+    let file = work.path().join(format!("video.{ext}"));
+    let headers = direct.header_block();
+    let mut f = ffmpeg.ffmpeg_command();
+    f.args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"])
+        .args(["-protocol_whitelist", "http,https,tcp,tls,crypto"])
+        .args(["-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10"]);
+    if !headers.is_empty() {
+        f.arg("-headers").arg(&headers);
+    }
+    f.arg("-i").arg(&url).args(["-c", "copy"]);
+    if matches!(ext, "mp4" | "m4a") {
+        f.args(["-movflags", "+faststart"]);
+    }
+    f.args(["-progress", "pipe:1"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = f.spawn().map_err(|source| UrlError::Spawn { tool: "ffmpeg", source })?;
+    let stderr = child.stderr.take().map(|s| spawn_tail_reader(s, 8 * 1024));
+    let total_us = video.duration.map(|d| d.as_micros() as f64).filter(|t| *t > 0.0);
+    let (status, cancelled) = watch_cancel(&[child.id()], cancel, || {
+        if let Some(stdout) = child.stdout.take() {
+            super::extract::read_ffmpeg_progress(stdout, total_us, &mut |p| on_progress(DownloadStage::Downloading, p * 0.98));
+        }
+        child.wait()
+    });
+    let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if cancelled {
+        return Err(UrlError::Cancelled);
+    }
+    if !status?.success() {
+        let msg = String::from_utf8_lossy(&stderr);
+        let line = msg.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("알 수 없는 오류");
+        return Err(super::extract::direct_error(direct, super::safety::redact_text(line)));
+    }
+    if std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err(UrlError::Failed("받은 영상 파일이 비어 있습니다".to_owned()));
+    }
+    let dest = unique_path(out_dir, &safe_file_stem(&video.title), ext);
+    move_file(&file, &dest)?;
+    on_progress(DownloadStage::Downloading, 1.0);
+    tracing::info!(ext, "브라우저에서 잡은 영상 저장 완료");
     Ok(dest)
 }
 

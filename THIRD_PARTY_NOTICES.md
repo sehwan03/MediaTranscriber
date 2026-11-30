@@ -12,6 +12,8 @@ MediaTranscriber 는 아래 오픈 소스 소프트웨어를 사용합니다.
 | [aws-lc-rs / aws-lc-sys](https://github.com/aws/aws-lc-rs) (rustls 암호화 백엔드) | TLS 암호화 | Apache-2.0 AND ISC (및 OpenSSL 계열 고지 포함) |
 | [sysinfo](https://github.com/GuillaumeGomez/sysinfo) | 시스템 정보 | MIT |
 | [windows-rs](https://github.com/microsoft/windows-rs) | Win32 API | MIT OR Apache-2.0 |
+| [wry](https://github.com/tauri-apps/wry) (Tauri) | 앱 안 브라우저 (WebView2 창) | MIT OR Apache-2.0 |
+| [webview2-com](https://github.com/wravery/webview2-rs) | WebView2 COM 바인딩 (영상 요청 감지) | MIT |
 | [rfd](https://github.com/PolyMeilleur/rfd) | 파일 대화상자 | MIT |
 | [serde](https://github.com/serde-rs/serde), serde_json | 설정 저장 | MIT OR Apache-2.0 |
 | [tracing](https://github.com/tokio-rs/tracing) 계열 | 로그 | MIT |
@@ -43,6 +45,12 @@ cargo about generate about.hbs > licenses.html
   Windows 실행 파일에는 Python 런타임 등 번들 구성 요소가 포함되며 각자의 라이선스를 따릅니다
   ([THIRD_PARTY_LICENSES](https://github.com/yt-dlp/yt-dlp/blob/master/THIRD_PARTY_LICENSES.txt)).
 - MediaTranscriber 는 yt-dlp 를 별도 프로세스로 실행하며 링크하지 않습니다.
+
+### Microsoft Edge WebView2 런타임 (앱 안 브라우저)
+
+- Windows 11 과 대부분의 Windows 10 에 기본으로 설치되어 있는 시스템 구성 요소이며, 설치 파일에 포함하지 않습니다.
+- 없을 때는 앱이 Microsoft 공식 배포 페이지(<https://developer.microsoft.com/microsoft-edge/webview2/>)를 안내합니다.
+- 라이선스: [Microsoft Edge WebView2 Runtime 사용 약관](https://developer.microsoft.com/microsoft-edge/webview2/)
 
 ### Whisper 모델 (ggml 형식)
 

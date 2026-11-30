@@ -153,7 +153,7 @@ fn from_html(
                 drm: false,
                 extractor: "page".to_owned(),
                 media_url: Some(m.to_string()),
-                direct: Some(DirectMedia { url: m.to_string(), referer: referer.clone() }),
+                direct: Some(DirectMedia::new(m.to_string(), referer.clone())),
                 request: RequestOpts::default(),
             }
         })
