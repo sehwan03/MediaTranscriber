@@ -14,12 +14,13 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
 - **앱 안 브라우저**: 로그인한 뒤 재생해야 영상 주소가 나오는 페이지(학교 LMS 등)는 앱 창 안의 브라우저에서
   로그인·재생하면, 재생할 때 나가는 영상 요청(MP4 · HLS 등)을 감지해 URL 변환 목록에 넣음
 - **영상 다운로드** (선택 기능, 설정에서 켜기): URL 변환에서 고른 영상을 최고 화질(가장 좋은 영상 + 가장 좋은 소리, 재인코딩 없음)로 mp4 또는 mkv 저장
-- **Local**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 기반, 인터넷 없이 동작 (모델 Tiny / Base / Small / Medium)
+- **Local**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 기반, 인터넷 없이 동작 (모델 Tiny / Base / Small / Medium / Large-v3 Turbo)
 - **Cloud**: OpenAI (`gpt-transcribe` 등) 또는 Google Gemini (`gemini-3.5-flash-lite` 등), 본인 API Key 사용
 - **Auto**: PC 성능(CPU·RAM·GPU·디스크)과 실제 측정 속도를 바탕으로 Local / Cloud 와 모델을 추천
 - **일괄 변환**: 여러 파일·폴더·드래그 앤 드롭, 파일별 진행률·취소, 실패해도 다음 파일 계속
 - **출력**: UTF-8 TXT (원본 이름 기반, 기존 파일 덮어쓰지 않음)
 - 한국어 · 영어 (자동 감지 지원)
+- **새 버전 알림**: 시작할 때 새 릴리즈가 있으면 알림 (설정에서 끌 수 있음)
 
 ## 설치
 
@@ -27,7 +28,7 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
    관리자 권한 없이 현재 사용자용으로 설치됩니다.
 2. 처음 실행하면 필요한 구성 요소를 안내합니다.
    - **FFmpeg**: 「FFmpeg 자동 설치」 (약 170 MB, LGPL 빌드, SHA-256 검증 후 앱 데이터 폴더에 설치)
-   - **Whisper 모델**: 설정 → 모델 관리에서 다운로드 (Base 148 MB 권장, SHA-256 검증)
+   - **Whisper 모델**: 설정 → 모델 관리에서 다운로드 (기본 Base 148 MB, 한국어는 Large-v3 Turbo Q5 574 MB 권장, SHA-256 검증)
    - **yt-dlp** (URL 변환을 쓸 때만): URL 변환 화면의 「설치」 또는 설정 → URL 변환 구성 요소 (약 23 MB, 공식 릴리스, SHA-256 검증)
 
 설치 프로그램 무결성은 Releases 의 `SHA256SUMS.txt` 와 비교해 확인할 수 있습니다.

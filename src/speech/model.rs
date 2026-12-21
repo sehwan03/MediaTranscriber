@@ -45,6 +45,17 @@ pub fn spec(model: WhisperModel) -> ModelSpec {
             size_bytes: 1_533_763_059,
             sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
         },
+        // large-v3-turbo: 2026-12 Hugging Face API (tree/main 의 lfs.oid / size) 에서 확인
+        WhisperModel::LargeV3TurboQ5 => ModelSpec {
+            file_name: "ggml-large-v3-turbo-q5_0.bin",
+            size_bytes: 574_041_195,
+            sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        },
+        WhisperModel::LargeV3Turbo => ModelSpec {
+            file_name: "ggml-large-v3-turbo.bin",
+            size_bytes: 1_624_555_275,
+            sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+        },
     }
 }
 
@@ -262,6 +273,18 @@ mod tests {
             to_hex(&digest),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn specs_are_unique_and_well_formed() {
+        let specs = WhisperModel::ALL.map(spec);
+        for (i, s) in specs.iter().enumerate() {
+            assert!(s.file_name.starts_with("ggml-") && s.file_name.ends_with(".bin"), "{}", s.file_name);
+            assert_eq!(s.sha256.len(), 64);
+            assert!(s.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert!(specs[i + 1..].iter().all(|o| o.file_name != s.file_name && o.sha256 != s.sha256));
+        }
+        assert_eq!(spec(WhisperModel::LargeV3TurboQ5).file_name, "ggml-large-v3-turbo-q5_0.bin");
     }
 
     #[test]

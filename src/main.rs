@@ -12,6 +12,7 @@ mod system;
 mod task;
 mod url;
 mod ui;
+mod update;
 mod utils;
 
 use anyhow::Context as _;

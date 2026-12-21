@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{AppPaths, CloudProvider, EngineMode, Settings, WhisperModel};
 use crate::media::MediaInfo;
@@ -14,6 +14,7 @@ use crate::engine_selector::{Choice, Recommendation, SelectorInput, recommend};
 use crate::system::SystemProfile;
 use crate::task::{JobEngine, Stage, TaskEvent, TranscribeJob, UrlJob};
 use crate::url::UrlVideo;
+use crate::utils::rate::{ProgressEta, RateEstimator, format_remaining};
 use zeroize::Zeroize;
 
 /// 확장자 기반 1차 필터. 실제 미디어 유효성은 등록 후 ffprobe 로 다시 검사한다.
@@ -134,6 +135,10 @@ pub struct BrowserUi {
     pub error: Option<String>,
     /// 「목록에 추가」: 감지한 영상을 URL 목록으로 (길이 확인 등은 백그라운드에서)
     pub add_requested: bool,
+    /// 크게 보기: 앱의 다른 영역(머리글·오른쪽 패널·상태 표시줄)을 숨기고 창을 최대화해 브라우저만 보인다
+    pub maximized: bool,
+    /// 크게 보기 전에 창이 최대화돼 있었는지 (원래 크기로 돌아갈 때 되돌린다). 앱이 관리한다.
+    pub window_was_maximized: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +219,7 @@ pub struct AppState {
     pub ffmpeg_relocate_requested: bool,
     next_file_id: u64,
     /// 모델 파일 설치 상태 (크기 기반 빠른 확인).
-    model_files: [ModelFileState; 4],
+    model_files: [ModelFileState; WhisperModel::ALL.len()],
     /// 진행 중인 모델 다운로드/검증.
     pub model_ops: Vec<ModelOp>,
     /// 이번 실행에서 SHA-256 검증을 통과한 모델.
@@ -258,6 +263,8 @@ pub struct AppState {
 
     /// 하드웨어 정보 (시작 시 백그라운드에서 수집)
     pub system: Option<SystemProfile>,
+    /// 시작 시 확인한 새 버전 (있을 때만)
+    pub update: Option<crate::update::NewRelease>,
     pub system_refresh_requested: bool,
     /// 성능 측정 요청/진행 중인 모델
     pub benchmark_requested: Option<WhisperModel>,
@@ -318,6 +325,30 @@ pub struct ModelOp {
     pub done: u64,
     pub total: u64,
     pub cancel: Arc<AtomicBool>,
+    /// 속도·남은 시간 추정
+    pub rate: RateEstimator,
+}
+
+impl ModelOp {
+    pub fn new(model: WhisperModel, kind: ModelOpKind, cancel: Arc<AtomicBool>) -> Self {
+        Self { model, kind, done: 0, total: 0, cancel, rate: RateEstimator::new(Instant::now()) }
+    }
+
+    /// "11.2 MB/s · 약 40초 남음". 측정 시작 직후에는 None.
+    pub fn speed_text(&self) -> Option<String> {
+        let now = Instant::now();
+        let rate = self.rate.rate(now)?;
+        let speed = format!("{}/s", crate::utils::format_bytes(rate as u64));
+        Some(match self.rate.remaining(now, self.done, self.total) {
+            Some(left) => format!("{speed} · {}", format_remaining(left)),
+            None => speed,
+        })
+    }
+
+    /// "약 40초 남음". 측정 시작 직후에는 None.
+    pub fn remaining_text(&self) -> Option<String> {
+        self.rate.remaining(Instant::now(), self.done, self.total).map(format_remaining)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +362,7 @@ pub enum ModelOpKind {
 pub enum JobState {
     Idle,
     Queued { cancel: Arc<AtomicBool> },
-    Running { cancel: Arc<AtomicBool>, stage: Stage, progress: f32 },
+    Running { cancel: Arc<AtomicBool>, stage: Stage, progress: f32, eta: ProgressEta },
     Completed { output: PathBuf, elapsed: Duration },
     Failed(String),
     Cancelled,
@@ -347,15 +378,6 @@ impl JobState {
             Self::Queued { cancel } | Self::Running { cancel, .. } => Some(cancel),
             _ => None,
         }
-    }
-}
-
-fn model_index(model: WhisperModel) -> usize {
-    match model {
-        WhisperModel::Tiny => 0,
-        WhisperModel::Base => 1,
-        WhisperModel::Small => 2,
-        WhisperModel::Medium => 3,
     }
 }
 
@@ -396,6 +418,7 @@ impl AppState {
                 browser: BrowserUi::default(),
             },
             system: None,
+            update: None,
             system_refresh_requested: false,
             benchmark_requested: None,
             benchmark_running: None,
@@ -452,11 +475,11 @@ impl AppState {
     // ---------- 모델 ----------
 
     pub fn model_file_state(&self, model: WhisperModel) -> ModelFileState {
-        self.model_files[model_index(model)]
+        self.model_files[model.index()]
     }
 
     pub fn refresh_model_state(&mut self, model: WhisperModel) {
-        self.model_files[model_index(model)] = model::quick_check(&self.paths.models_dir, model);
+        self.model_files[model.index()] = model::quick_check(&self.paths.models_dir, model);
     }
 
     pub fn model_op(&self, model: WhisperModel) -> Option<&ModelOp> {
@@ -469,6 +492,7 @@ impl AppState {
                 if let Some(op) = self.model_ops.iter_mut().find(|op| op.model == model) {
                     op.done = done;
                     op.total = total;
+                    op.rate.update(Instant::now(), done);
                 }
             }
             ModelEvent::DownloadFinished { model, result } => {
@@ -529,6 +553,7 @@ impl AppState {
             profile,
             benchmarks: &self.settings.benchmarks,
             preferred_model: self.settings.whisper_model,
+            language: self.settings.language,
             is_installed: &|m| self.model_file_state(m) == ModelFileState::Installed,
             model_size: &|m| model::spec(m).size_bytes,
             total_audio,
@@ -791,7 +816,15 @@ impl AppState {
             TaskEvent::Progress { stage, progress, .. } => {
                 // 취소 요청 후 늦게 도착한 진행률은 무시하지 않고 갱신하되, 플래그는 유지한다.
                 if let Some(cancel) = file.job.cancel_flag().cloned() {
-                    file.job = JobState::Running { cancel, stage, progress };
+                    let mut eta = match &file.job {
+                        JobState::Running { eta, .. } => eta.clone(),
+                        _ => ProgressEta::default(),
+                    };
+                    // 영상 받기·모델 로드 시간은 인식 속도와 무관하므로, 그 뒤부터 측정한다.
+                    if eta.is_started() || !matches!(stage, Stage::Downloading | Stage::LoadingModel) {
+                        eta.observe(Instant::now(), progress);
+                    }
+                    file.job = JobState::Running { cancel, stage, progress, eta };
                 }
             }
             TaskEvent::Completed { output, elapsed, .. } => {

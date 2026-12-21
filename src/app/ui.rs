@@ -32,6 +32,8 @@ pub struct MediaTranscriberApp {
     key_rx: Receiver<(CloudProvider, Result<(), String>)>,
     system_tx: Sender<SystemProfile>,
     system_rx: Receiver<SystemProfile>,
+    /// 시작 시 새 버전 확인 결과 (새 버전이 있을 때만 온다)
+    update_rx: Receiver<crate::update::NewRelease>,
     install_tx: Sender<InstallEvent>,
     install_rx: Receiver<InstallEvent>,
     /// URL 변환: yt-dlp 확인/설치, 영상 탐색 결과
@@ -132,6 +134,10 @@ impl MediaTranscriberApp {
         let (install_tx, install_rx) = mpsc::channel();
         let (url_tx, url_rx) = mpsc::channel();
         let (download_tx, download_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        if state.settings.check_updates {
+            spawn_update_check(&cc.egui_ctx, update_tx);
+        }
 
         // 지난 실행이 비정상 종료로 남긴 URL 임시 오디오 정리
         let removed = crate::utils::tempfile::cleanup_stale(&state.paths.temp_dir, "url");
@@ -148,6 +154,7 @@ impl MediaTranscriberApp {
             key_rx,
             system_tx,
             system_rx,
+            update_rx,
             install_tx,
             install_rx,
             url_tx,
@@ -370,6 +377,35 @@ impl MediaTranscriberApp {
         }
     }
 
+    /// 브라우저 「크게 보기」 상태를 창에 반영한다. 이번 프레임을 브라우저만으로 그려야 하면 true.
+    ///
+    /// - 켤 때: 지금 창이 최대화돼 있었는지 기억하고 창을 최대화한다.
+    /// - 끌 때: 원래 최대화돼 있지 않았으면 창 크기를 되돌린다.
+    /// - 브라우저를 숨기거나(목록으로·닫기) 다른 화면으로 가면 자동으로 끈다.
+    fn sync_browser_maximize(&mut self, ctx: &egui::Context) -> bool {
+        let here = self.state.view == View::Main
+            && self.state.input_mode == crate::app::InputMode::Url
+            && self.state.url_ui.browser.open;
+        let b = &mut self.state.url_ui.browser;
+        if b.maximized && !here {
+            b.maximized = false;
+        }
+        if b.maximized {
+            if b.window_was_maximized.is_none() {
+                let was = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                b.window_was_maximized = Some(was);
+                if !was {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+        } else if let Some(was) = b.window_was_maximized.take()
+            && !was
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        b.maximized
+    }
+
     /// 앱 안 브라우저: 만들기·자리 맞추기·숨기기·명령 처리
     #[cfg(windows)]
     fn sync_browser(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
@@ -565,6 +601,9 @@ impl MediaTranscriberApp {
         while let Ok(profile) = self.system_rx.try_recv() {
             self.state.system = Some(profile);
         }
+        if let Ok(release) = self.update_rx.try_recv() {
+            self.state.update = Some(release);
+        }
         if std::mem::take(&mut self.state.system_refresh_requested) {
             self.collect_system_info(ctx);
         }
@@ -634,7 +673,7 @@ impl MediaTranscriberApp {
                 ModelOpKind::Download => self.models.start_download(dir, model),
                 ModelOpKind::Verify => self.models.start_verify(dir, model),
             };
-            self.state.model_ops.push(ModelOp { model, kind, done: 0, total: 0, cancel });
+            self.state.model_ops.push(ModelOp::new(model, kind, cancel));
         }
 
         let Some(tasks) = &self.tasks else { return };
@@ -709,42 +748,13 @@ impl eframe::App for MediaTranscriberApp {
         self.sync_media_worker();
         self.sync_workers();
 
-        let bar = |x: i8, y: i8| egui::Frame::new().fill(theme::HEADER).inner_margin(egui::Margin::symmetric(x, y));
-        egui::Panel::top("header")
-            .frame(bar(20, 12))
-            .show_separator_line(false)
-            .show(ui, |ui| header(ui, &mut self.state));
-        egui::Panel::bottom("status_bar")
-            .frame(bar(20, 6))
-            .show_separator_line(false)
-            .show(ui, |ui| status_bar(ui, &self.state));
-
-        match self.state.view {
-            View::Main => {
-                egui::Panel::right("side_panel")
-                    .resizable(false)
-                    .exact_size(372.0)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 8, right: 20, top: 16, bottom: 12 }))
-                    .show(ui, |ui| {
-                        egui::Panel::bottom("side_footer")
-                            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
-                            .show_separator_line(false)
-                            .resizable(false)
-                            .show(ui, |ui| ui::task_panel::show_footer(ui, &mut self.state));
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| ui::task_panel::show(ui, &mut self.state));
-                    });
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 20, right: 8, top: 16, bottom: 12 }))
-                    .show(ui, |ui| ui::file_panel::show(ui, &mut self.state));
-            }
-            View::Settings => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(20, 16)))
-                    .show(ui, |ui| ui::settings_panel::show(ui, &mut self.state));
-            }
+        // 브라우저 크게 보기: 브라우저만 창 전체에 보인다 (툴바의 「원래 크기」로 돌아간다)
+        if self.sync_browser_maximize(ui.ctx()) {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(8, 8)))
+                .show(ui, |ui| ui::browser_panel::show(ui, &mut self.state));
+        } else {
+            main_panels(ui, &mut self.state);
         }
 
         // 동의 화면에서 "전송"을 누르면 다음 sync 에서 바로 작업을 등록한다.
@@ -886,6 +896,16 @@ fn header(ui: &mut egui::Ui, state: &mut AppState) {
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // 새 버전 알림: 누르면 릴리즈 페이지를 브라우저로 연다
+            if let Some(release) = &state.update {
+                let resp = theme::pill(ui, &format!("새 버전 v{}", release.version), theme::Tone::Info)
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&release.url));
+                }
+                ui.add_space(8.0);
+            }
             // 전체 상태 배지
             let active = state.files.iter().filter(|f| f.job.is_active()).count();
             if active > 0 {
@@ -922,6 +942,25 @@ fn header(ui: &mut egui::Ui, state: &mut AppState) {
     });
 }
 
+/// 새 버전 확인 (백그라운드). 실패해도 사용자에게 알리지 않고 로그만 남긴다.
+fn spawn_update_check(ctx: &egui::Context, tx: Sender<crate::update::NewRelease>) {
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new().name("update-check".to_owned()).spawn(move || {
+        match crate::update::check_latest(crate::APP_VERSION) {
+            Ok(Some(release)) => {
+                tracing::info!(version = %release.version, "새 버전 있음");
+                let _ = tx.send(release);
+                ctx.request_repaint();
+            }
+            Ok(None) => tracing::info!("최신 버전 사용 중"),
+            Err(e) => tracing::warn!(error = %e, "새 버전 확인 실패"),
+        }
+    });
+    if let Err(err) = spawned {
+        tracing::error!(error = %err, "새 버전 확인 스레드 생성 실패");
+    }
+}
+
 fn status_bar(ui: &mut egui::Ui, state: &AppState) {
     ui.horizontal(|ui| {
         let (text, color) = match &state.status {
@@ -941,3 +980,43 @@ fn status_bar(ui: &mut egui::Ui, state: &AppState) {
     });
 }
 
+/// 평소 화면: 머리글 · 상태 표시줄 · (변환 화면이면) 오른쪽 작업 패널 · 가운데 내용
+fn main_panels(ui: &mut egui::Ui, state: &mut AppState) {
+    let bar = |x: i8, y: i8| egui::Frame::new().fill(theme::HEADER).inner_margin(egui::Margin::symmetric(x, y));
+    egui::Panel::top("header")
+        .frame(bar(20, 12))
+        .show_separator_line(false)
+        .show(ui, |ui| header(ui, state));
+    egui::Panel::bottom("status_bar")
+        .frame(bar(20, 6))
+        .show_separator_line(false)
+        .show(ui, |ui| status_bar(ui, state));
+
+    match state.view {
+        View::Main => {
+            egui::Panel::right("side_panel")
+                .resizable(false)
+                .exact_size(372.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 8, right: 20, top: 16, bottom: 12 }))
+                .show(ui, |ui| {
+                    egui::Panel::bottom("side_footer")
+                        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 12, bottom: 0 }))
+                        .show_separator_line(false)
+                        .resizable(false)
+                        .show(ui, |ui| ui::task_panel::show_footer(ui, state));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui::task_panel::show(ui, state));
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 20, right: 8, top: 16, bottom: 12 }))
+                .show(ui, |ui| ui::file_panel::show(ui, state));
+        }
+        View::Settings => {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(20, 16)))
+                .show(ui, |ui| ui::settings_panel::show(ui, state));
+        }
+    }
+}

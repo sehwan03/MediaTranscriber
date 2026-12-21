@@ -16,17 +16,38 @@ pub enum EngineMode {
 
 
 /// 로컬 Whisper 모델 (whisper.cpp ggml 형식).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+///
+/// settings.json 에는 변형 이름(`"Base"`, `"LargeV3TurboQ5"` 등)으로 저장된다.
+/// 새 변형은 뒤에만 추가하고 기존 이름은 바꾸지 않는다 (이전 설정 파일 호환).
+/// 선언 순서는 UI 표시 순서일 뿐 메모리/품질 순서가 아니다 — 대체 모델은 [`Self::fallbacks`] 참고.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WhisperModel {
     Tiny,
     #[default]
     Base,
     Small,
     Medium,
+    /// large-v3-turbo q5_0 양자화 (인코더 32층 / 디코더 4층). Medium 보다 작고 빠르면서 더 정확하다.
+    LargeV3TurboQ5,
+    /// large-v3-turbo 원본 fp16
+    LargeV3Turbo,
 }
 
 impl WhisperModel {
-    pub const ALL: [Self; 4] = [Self::Tiny, Self::Base, Self::Small, Self::Medium];
+    pub const ALL: [Self; 6] =
+        [Self::Tiny, Self::Base, Self::Small, Self::Medium, Self::LargeV3TurboQ5, Self::LargeV3Turbo];
+
+    /// [`Self::ALL`] 안의 위치 (모델별 상태 배열 인덱스).
+    pub fn index(self) -> usize {
+        match self {
+            Self::Tiny => 0,
+            Self::Base => 1,
+            Self::Small => 2,
+            Self::Medium => 3,
+            Self::LargeV3TurboQ5 => 4,
+            Self::LargeV3Turbo => 5,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,16 +55,36 @@ impl WhisperModel {
             Self::Base => "Base",
             Self::Small => "Small",
             Self::Medium => "Medium",
+            Self::LargeV3TurboQ5 => "Large-v3 Turbo (Q5)",
+            Self::LargeV3Turbo => "Large-v3 Turbo",
         }
     }
 
     /// 추론 시 예상 메모리 사용량 (MiB, whisper.cpp README 기준 근사값).
+    /// large-v3-turbo 는 README 에 값이 없어 모델 파일 크기 + 로드 로그의 KV 캐시·계산 버퍼(약 400 MB)로 잡은 근사값.
     pub fn approx_memory_mb(self) -> u32 {
         match self {
             Self::Tiny => 273,
             Self::Base => 388,
             Self::Small => 852,
             Self::Medium => 2100,
+            Self::LargeV3TurboQ5 => 1000,
+            Self::LargeV3Turbo => 2000,
+        }
+    }
+
+    /// 메모리가 부족할 때 시도할 순서 (자신 포함, 정확도 높은 것부터, 메모리 사용량은 줄어드는 순).
+    /// Medium 은 turbo-q5 보다 메모리를 더 쓰므로 turbo 계열의 대체 후보에서 빠진다.
+    pub fn fallbacks(self) -> &'static [Self] {
+        match self {
+            Self::Tiny => &[Self::Tiny],
+            Self::Base => &[Self::Base, Self::Tiny],
+            Self::Small => &[Self::Small, Self::Base, Self::Tiny],
+            Self::Medium => &[Self::Medium, Self::LargeV3TurboQ5, Self::Small, Self::Base, Self::Tiny],
+            Self::LargeV3TurboQ5 => &[Self::LargeV3TurboQ5, Self::Small, Self::Base, Self::Tiny],
+            Self::LargeV3Turbo => {
+                &[Self::LargeV3Turbo, Self::LargeV3TurboQ5, Self::Small, Self::Base, Self::Tiny]
+            }
         }
     }
 }
@@ -214,6 +255,8 @@ pub struct Settings {
     pub url_auth: crate::url::UrlAuth,
     /// 영상 파일 받기 (부가 기능, 기본 꺼짐)
     pub video_download: bool,
+    /// 시작할 때 GitHub 에 새 버전이 있는지 확인 (알림만, 기본 켜짐)
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -228,6 +271,7 @@ impl Default for Settings {
             benchmarks: Vec::new(),
             url_auth: crate::url::UrlAuth::None,
             video_download: false,
+            check_updates: true,
         }
     }
 }
@@ -303,6 +347,7 @@ mod tests {
             benchmarks: Vec::new(),
             url_auth: crate::url::UrlAuth::Browser(crate::url::Browser::Edge),
             video_download: true,
+            check_updates: false,
         };
         settings.save(&path).expect("save");
         let loaded = Settings::load(&path).expect("load").expect("exists");
@@ -321,7 +366,40 @@ mod tests {
         let loaded = Settings::load(&path).expect("load").expect("exists");
         assert_eq!(loaded.engine_mode, EngineMode::Cloud);
         assert_eq!(loaded.whisper_model, WhisperModel::Base);
+        // 이전 버전 설정 파일에는 없는 항목: 기본값(켜짐)
+        assert!(loaded.check_updates);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whisper_model_names_are_stable_and_new_models_roundtrip() {
+        // 이전 버전이 저장한 이름은 그대로 읽혀야 한다.
+        for (json, model) in [
+            (r#"{"whisper_model":"Tiny"}"#, WhisperModel::Tiny),
+            (r#"{"whisper_model":"Base"}"#, WhisperModel::Base),
+            (r#"{"whisper_model":"Small"}"#, WhisperModel::Small),
+            (r#"{"whisper_model":"Medium"}"#, WhisperModel::Medium),
+        ] {
+            let s: Settings = serde_json::from_str(json).expect("parse");
+            assert_eq!(s.whisper_model, model);
+        }
+        for model in WhisperModel::ALL {
+            let s = Settings { whisper_model: model, ..Settings::default() };
+            let back: Settings = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
+            assert_eq!(back.whisper_model, model);
+        }
+        assert_eq!(serde_json::to_string(&WhisperModel::LargeV3TurboQ5).expect("ser"), r#""LargeV3TurboQ5""#);
+    }
+
+    #[test]
+    fn model_index_and_fallbacks_are_consistent() {
+        for (i, model) in WhisperModel::ALL.into_iter().enumerate() {
+            assert_eq!(model.index(), i);
+            let chain = model.fallbacks();
+            assert_eq!(chain[0], model);
+            // 대체 후보는 메모리를 점점 덜 쓴다
+            assert!(chain.windows(2).all(|w| w[0].approx_memory_mb() > w[1].approx_memory_mb()), "{model:?}");
+        }
     }
 
     #[test]

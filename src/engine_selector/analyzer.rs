@@ -53,12 +53,18 @@ impl SpeedSource {
 
 /// 8 스레드 최신 데스크톱 CPU 기준 대략적 배속 (whisper.cpp CPU, greedy).
 /// 모델 간 상대 비율 계산에도 사용한다.
+///
+/// large-v3-turbo 는 인코더(32층)가 Medium(24층)보다 무겁지만 디코더가 4층뿐이라 전체로는 Medium 보다 빠르다.
+/// q5_0 은 가중치 읽기량이 줄어 fp16 보다 조금 더 빠르다. 실측 전 보수적 근사값이며,
+/// 설정 → 성능 측정 결과가 있으면 그 값이 우선한다.
 fn baseline_rtf(model: WhisperModel) -> f32 {
     match model {
         WhisperModel::Tiny => 20.0,
         WhisperModel::Base => 8.0,
         WhisperModel::Small => 3.0,
         WhisperModel::Medium => 1.0,
+        WhisperModel::LargeV3TurboQ5 => 1.6,
+        WhisperModel::LargeV3Turbo => 1.3,
     }
 }
 

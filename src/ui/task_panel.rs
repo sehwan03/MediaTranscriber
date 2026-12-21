@@ -127,9 +127,11 @@ fn settings_card(ui: &mut egui::Ui, state: &mut AppState) {
 fn model_text(model: WhisperModel) -> String {
     let note = match model {
         WhisperModel::Tiny => "가장 빠름",
-        WhisperModel::Base => "권장",
+        WhisperModel::Base => "기본",
         WhisperModel::Small => "더 정확",
-        WhisperModel::Medium => "가장 정확 · 느림",
+        WhisperModel::Medium => "느림",
+        WhisperModel::LargeV3TurboQ5 => "한국어 권장",
+        WhisperModel::LargeV3Turbo => "가장 정확",
     };
     format!("{} — {note}", model.label())
 }
@@ -144,7 +146,12 @@ fn model_status(ui: &mut egui::Ui, state: &mut AppState) {
                 ModelOpKind::Verify => "검증",
             };
             let p = if op.total > 0 { op.done as f32 / op.total as f32 } else { 0.0 };
-            ui.label(RichText::new(format!("{} {label} {:.0}%", model.label(), p * 100.0)).size(12.0).color(theme::TEXT_DIM));
+            let left = op.remaining_text().map(|t| format!(" · {t}")).unwrap_or_default();
+            ui.label(
+                RichText::new(format!("{} {label} {:.0}%{left}", model.label(), p * 100.0))
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+            );
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
             theme::paint_progress(ui.painter(), rect, p, theme::ACCENT);
             return;
@@ -208,8 +215,8 @@ fn auto_card(ui: &mut egui::Ui, state: &mut AppState) {
             });
         } else if ui
             .add_enabled(installed && !busy, egui::Button::new("성능 측정 (30초 샘플)"))
-            .on_hover_text("등록된 파일의 앞 30초(없으면 합성 신호)로 이 PC의 실제 처리 속도를 잽니다.")
-            .on_disabled_hover_text("모델 설치 후, 변환 중이 아닐 때 측정할 수 있습니다.")
+            .on_hover_text("앞 30초로 처리 속도 측정")
+            .on_disabled_hover_text("모델 설치 후 측정 가능")
             .clicked()
         {
             state.benchmark_requested = Some(model);

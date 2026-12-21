@@ -203,14 +203,14 @@ fn list_header(ui: &mut egui::Ui, state: &mut AppState) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(!state.files.is_empty(), egui::Button::new(RichText::new("모두 지우기").size(13.0)))
-                .on_hover_text("목록을 비웁니다. 진행 중인 작업은 취소되고, 저장된 TXT 는 남습니다.")
+                .on_hover_text("진행 중인 작업은 취소, 저장된 TXT는 유지")
                 .clicked()
             {
                 state.clear_files();
             }
             if ui
                 .add_enabled(c.done > 0 || c.failed > 0, egui::Button::new(RichText::new("완료·실패 지우기").size(13.0)))
-                .on_hover_text("목록에서만 지웁니다. 저장된 TXT 파일과 결과 목록은 그대로 남습니다.")
+                .on_hover_text("저장된 TXT는 유지")
                 .clicked()
             {
                 state.clear_finished();
@@ -354,13 +354,23 @@ fn file_row(ui: &mut egui::Ui, state: &AppState, index: usize, current_engine: &
     let line2_y = rect.top() + 39.0;
     let line_width = btn.left() - 12.0 - text_left;
     match &file.job {
-        JobState::Running { progress, stage, .. } if !cancelling => {
-            let bar = Rect::from_min_size(pos2(text_left, line2_y - 3.0), vec2((line_width - 130.0).max(60.0), 6.0));
+        JobState::Running { progress, stage, eta, .. } if !cancelling => {
+            let left = eta.remaining(std::time::Instant::now());
+            // 남은 시간 문구가 붙으면 글자 영역을 넓힌다
+            let text_w = if left.is_some() { 230.0 } else { 130.0 };
+            let bar = Rect::from_min_size(pos2(text_left, line2_y - 3.0), vec2((line_width - text_w).max(60.0), 6.0));
             theme::paint_progress(&painter, bar, *progress, theme::ACCENT);
+            let mut text = format!("{:.0}% · {}", progress * 100.0, stage.label());
+            if let Some(left) = left {
+                text.push_str(" · ");
+                text.push_str(&crate::utils::rate::format_remaining(left));
+                // 진행 보고가 드문드문 와도(구간당 5% 단위) 남은 시간이 매초 줄어들도록 다시 그린다
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
             painter.text(
                 pos2(bar.right() + 10.0, line2_y),
                 Align2::LEFT_CENTER,
-                format!("{:.0}% · {}", progress * 100.0, stage.label()),
+                text,
                 FontId::proportional(12.0),
                 theme::TEXT_DIM,
             );

@@ -1,6 +1,6 @@
 [package]
 name = "media-transcriber"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "MediaTranscriber - 음성 및 동영상 텍스트 추출 프로그램"
 license = "MIT OR Apache-2.0"

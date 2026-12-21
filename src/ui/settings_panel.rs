@@ -255,13 +255,22 @@ fn sections(ui: &mut egui::Ui, state: &mut AppState) {
         theme::card_title(ui, "영상 다운로드", Some("URL 변환에서 고른 영상을 최고 화질 영상 파일로 저장합니다"));
         ui.checkbox(&mut state.settings.video_download, "영상 다운로드 사용");
         ui.label(
-            RichText::new(format!(
-                "켜면 URL 변환 화면에 「선택한 영상 저장」 버튼이 생깁니다. 저장 위치: {} (변환 결과와 같은 폴더) · 화질이 높을수록 파일이 큽니다.",
-                state.output_dir().display()
-            ))
-            .size(11.5)
-            .color(theme::TEXT_FAINT),
+            RichText::new(format!("저장 위치: {}", state.output_dir().display()))
+                .size(11.5)
+                .color(theme::TEXT_FAINT),
         );
+    });
+    ui.add_space(12.0);
+
+    theme::card(ui, |ui| {
+        theme::card_title(ui, "업데이트", None);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut state.settings.check_updates, "시작 시 새 버전 확인");
+            if let Some(release) = &state.update {
+                ui.add_space(12.0);
+                ui.hyperlink_to(format!("새 버전 v{}", release.version), &release.url);
+            }
+        });
     });
     ui.add_space(12.0);
 
@@ -398,7 +407,7 @@ fn system_info(ui: &mut egui::Ui, state: &mut AppState) {
             for gpu in &p.gpus {
                 ui.label(format!("{} (전용 VRAM {})", gpu.name, format_bytes(gpu.dedicated_vram)));
             }
-            ui.label(RichText::new("현재 빌드는 CPU 추론만 사용합니다 (GPU 가속은 추후 옵션).").weak());
+            ui.label(RichText::new("CPU로만 처리합니다 (GPU 미지원)").weak());
         });
         ui.end_row();
 
@@ -438,7 +447,7 @@ fn system_info(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.spinner();
             } else if ui
                 .add_enabled(installed && !busy, egui::Button::new("측정").small())
-                .on_disabled_hover_text("모델 설치 후, 변환·측정 중이 아닐 때 측정할 수 있습니다.")
+                .on_disabled_hover_text("모델 설치 후 측정 가능")
                 .clicked()
             {
                 state.benchmark_requested = Some(model);
@@ -447,7 +456,7 @@ fn system_info(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
     ui.label(
-        RichText::new("측정 전 값은 CPU 정보 기반 추정치입니다. 등록된 파일이 있으면 그 앞 30초로 측정합니다.").weak(),
+        RichText::new("측정 전 값은 추정치입니다").weak(),
     );
 }
 
@@ -503,7 +512,7 @@ fn api_key_editor(ui: &mut egui::Ui, state: &mut AppState, provider: CloudProvid
                 }
             });
             ui.checkbox(&mut state.remember_api_key, "이 PC에 기억 (Windows 자격 증명 관리자)")
-                .on_hover_text("선택하지 않으면 앱을 닫을 때 키가 사라지고, 디스크에 아무것도 남지 않습니다.");
+                .on_hover_text("끄면 앱 종료 시 키가 지워집니다");
         }
     }
 }
@@ -532,11 +541,16 @@ fn model_manager(ui: &mut egui::Ui, state: &mut AppState) {
                     ModelOpKind::Verify => "검증",
                 };
                 let p = if op.total > 0 { op.done as f32 / op.total as f32 } else { 0.0 };
-                ui.add(egui::ProgressBar::new(p).desired_width(200.0).text(format!(
-                    "{label} {} / {}",
-                    format_bytes(op.done),
-                    format_bytes(op.total)
-                )));
+                ui.vertical(|ui| {
+                    ui.add(egui::ProgressBar::new(p).desired_width(200.0).text(format!(
+                        "{label} {} / {}",
+                        format_bytes(op.done),
+                        format_bytes(op.total)
+                    )));
+                    // 속도·남은 시간 (시작 직후 2초는 측정 중)
+                    let note = op.speed_text().unwrap_or_else(|| "속도 측정 중…".to_owned());
+                    ui.label(RichText::new(note).size(11.5).color(theme::TEXT_FAINT));
+                });
                 if ui.button("취소").clicked() {
                     op.cancel.store(true, Ordering::Relaxed);
                 }
@@ -588,7 +602,7 @@ fn model_manager(ui: &mut egui::Ui, state: &mut AppState) {
                         }
                     } else if ui
                         .add_enabled(can_delete, egui::Button::new("삭제"))
-                        .on_disabled_hover_text("변환 작업 중에는 삭제할 수 없습니다.")
+                        .on_disabled_hover_text("변환 중에는 삭제 불가")
                         .clicked()
                     {
                         state.delete_confirm = Some(model);

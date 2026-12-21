@@ -81,7 +81,7 @@ fn input_card(ui: &mut egui::Ui, state: &mut AppState) {
             let btn_w = 104.0;
             let browser_w = if state.url_ui.browser.alive { 176.0 } else { 128.0 };
             let edit = egui::TextEdit::singleline(&mut state.url_ui.input)
-                .hint_text("https://…")
+                .hint_text("주소 또는 검색어")
                 .desired_width(ui.available_width() - btn_w - browser_w - 16.0)
                 .margin(vec2(10.0, 7.0));
             let resp = ui.add_enabled(!running, edit);
@@ -93,13 +93,28 @@ fn input_card(ui: &mut egui::Ui, state: &mut AppState) {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
-                let can = ready && !state.url_ui.input.trim().is_empty();
+                // 링크면 「영상 찾기」, 그냥 텍스트면 앱 안 브라우저에서 검색
+                let target = super::browser_panel::resolve_input(&state.url_ui.input);
+                let is_search = matches!(target, Some(super::browser_panel::AddressInput::Search(_)));
+                let (label, can) = if is_search { ("검색", true) } else { ("영상 찾기", ready && target.is_some()) };
                 let clicked = ui
-                    .add_enabled(can, theme::primary_button("영상 찾기").min_size(vec2(btn_w, 32.0)))
-                    .on_disabled_hover_text(if ready { "주소를 입력하세요" } else { "구성 요소를 먼저 설치하세요" })
+                    .add_enabled(can, theme::primary_button(label).min_size(vec2(btn_w, 32.0)))
+                    .on_disabled_hover_text(if !ready && target.is_some() {
+                        "구성 요소를 먼저 설치하세요"
+                    } else {
+                        "주소를 입력하세요"
+                    })
                     .clicked();
                 if (clicked || enter) && can {
-                    state.url_ui.discover_requested = true;
+                    match target {
+                        Some(super::browser_panel::AddressInput::Search(url)) => super::browser_panel::open_in_browser(state, url),
+                        Some(super::browser_panel::AddressInput::Url(url)) => {
+                            // `lms.example.ac.kr/…` 처럼 스킴 없이 넣은 주소도 https:// 를 붙여 찾는다
+                            state.url_ui.input = url;
+                            state.url_ui.discover_requested = true;
+                        }
+                        None => {}
+                    }
                 }
             }
             open_browser_button(ui, state, browser_w, !running);
@@ -113,15 +128,18 @@ fn input_card(ui: &mut egui::Ui, state: &mut AppState) {
 fn open_browser_button(ui: &mut egui::Ui, state: &mut AppState, width: f32, enabled: bool) {
     let b = &mut state.url_ui.browser;
     let (label, tip) = if b.alive {
-        ("브라우저로 돌아가기", "열어 둔 브라우저로 돌아갑니다 (로그인 상태 유지)")
+        ("브라우저로 돌아가기", "로그인 상태 유지")
     } else {
-        ("브라우저로 열기", "로그인한 뒤 재생해야 하는 강의 영상은 앱 안 브라우저에서 재생하면 찾을 수 있습니다")
+        ("브라우저로 열기", "로그인이 필요한 강의 영상용")
     };
     if ui.add_enabled(enabled, egui::Button::new(label).min_size(vec2(width, 32.0))).on_hover_text(tip).clicked() {
         b.open = true;
-        // 이미 열려 있으면 보던 페이지 그대로 (다른 주소는 브라우저 주소창에서 이동)
+        // 이미 열려 있으면 보던 페이지 그대로 (다른 주소는 브라우저 주소창에서 이동).
+        // 새로 열 때 입력값이 링크가 아니면 구글 검색 결과로 연다.
         if !b.alive {
-            b.address = super::browser_panel::normalize_address(&state.url_ui.input).unwrap_or_default();
+            b.address = super::browser_panel::resolve_input(&state.url_ui.input)
+                .map(|t| t.url().to_owned())
+                .unwrap_or_default();
         }
     }
 }
@@ -163,7 +181,7 @@ fn auth_row(ui: &mut egui::Ui, state: &mut AppState, enabled: bool) {
                 });
             });
             ui.label(
-                RichText::new("이 브라우저에 로그인해 둔 상태로 영상을 받습니다. 잘 안 되면 브라우저를 닫고 다시 시도하세요.")
+                RichText::new("이 브라우저의 로그인 상태를 사용합니다")
                 .size(11.5)
                 .color(theme::TEXT_FAINT),
             );
@@ -196,7 +214,7 @@ fn results(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("주소를 입력하고 「영상 찾기」를 누르세요").color(theme::TEXT_DIM));
                     ui.label(
-                        RichText::new("페이지에서 찾은 영상이 여기에 나열됩니다. 변환할 영상을 직접 고를 수 있습니다.")
+                        RichText::new("찾은 영상이 여기에 표시됩니다")
                             .size(12.0)
                             .color(theme::TEXT_FAINT),
                     );
@@ -208,7 +226,7 @@ fn results(ui: &mut egui::Ui, state: &mut AppState) {
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("영상을 찾는 중… 페이지에 따라 수십 초 걸릴 수 있습니다").color(theme::TEXT_DIM));
+                    ui.label(RichText::new("영상을 찾는 중…").color(theme::TEXT_DIM));
                 });
             });
         }
@@ -270,7 +288,7 @@ fn results(ui: &mut egui::Ui, state: &mut AppState) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         save = ui
                             .add_enabled(selected > 0, egui::Button::new(RichText::new(format!("선택한 영상 저장 · {selected}개")).size(13.0)))
-                            .on_hover_text("최고 화질 영상 파일로 저장합니다 (변환과 별개)")
+                            .on_hover_text("최고 화질로 저장")
                             .on_disabled_hover_text("저장할 영상을 선택하세요")
                             .clicked();
                     });
