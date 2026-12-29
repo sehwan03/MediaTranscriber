@@ -8,6 +8,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
 use super::theme::{self, Icon, Tone};
 use crate::app::{AppState, InputMode, JobState, ProbeState, StatusLevel};
 use crate::media::format_duration;
+use crate::task::Stage;
 use crate::utils::format_bytes;
 
 const ROW_H: f32 = 58.0;
@@ -360,7 +361,10 @@ fn file_row(ui: &mut egui::Ui, state: &AppState, index: usize, current_engine: &
             let text_w = if left.is_some() { 230.0 } else { 130.0 };
             let bar = Rect::from_min_size(pos2(text_left, line2_y - 3.0), vec2((line_width - text_w).max(60.0), 6.0));
             theme::paint_progress(&painter, bar, *progress, theme::ACCENT);
-            let mut text = format!("{:.0}% · {}", progress * 100.0, stage.label());
+            let mut text = match stage {
+                Stage::Colab => stage.label().to_owned(),
+                _ => format!("{:.0}% · {}", progress * 100.0, stage.label()),
+            };
             if let Some(left) = left {
                 text.push_str(" · ");
                 text.push_str(&crate::utils::rate::format_remaining(left));

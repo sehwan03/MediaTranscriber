@@ -57,7 +57,7 @@ impl Dispatcher {
             }
             let limit = match &front.engine {
                 JobEngine::Cloud { settings, .. } => (settings.max_concurrent_requests as usize).clamp(1, MAX_CLOUD_CONCURRENCY),
-                JobEngine::Local { .. } => 1,
+                JobEngine::Local { .. } | JobEngine::Colab { .. } => 1,
             };
             if self.active >= limit {
                 break;
@@ -140,5 +140,5 @@ fn process(
         return Err(JobError::Cancelled);
     }
     send(Stage::Saving, TRANSCRIBE_END);
-    Ok(txt::save_txt_named(&job.output_dir, &input.output_stem, &transcript)?)
+    Ok(txt::save_result(&job.output_dir, &input.output_stem, &transcript)?)
 }

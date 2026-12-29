@@ -15,7 +15,8 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
   로그인·재생하면, 재생할 때 나가는 영상 요청(MP4 · HLS 등)을 감지해 URL 변환 목록에 넣음
 - **영상 다운로드** (선택 기능, 설정에서 켜기): URL 변환에서 고른 영상을 최고 화질(가장 좋은 영상 + 가장 좋은 소리, 재인코딩 없음)로 mp4 또는 mkv 저장
 - **Local**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 기반, 인터넷 없이 동작 (모델 Tiny / Base / Small / Medium / Large-v3 Turbo)
-- **Cloud**: OpenAI (`gpt-transcribe` 등) 또는 Google Gemini (`gemini-3.5-flash-lite` 등), 본인 API Key 사용
+- **Cloud (Colab)**: 본인 Google 계정의 Colab GPU 로 Large-v3 Turbo 실행 (API Key 불필요, 무료 GPU 는 배정되지 않을 때가 있음)
+- **Cloud (API)**: OpenAI (`gpt-transcribe` 등) 또는 Google Gemini (`gemini-3.5-flash-lite` 등), 본인 API Key 사용
 - **Auto**: PC 성능(CPU·RAM·GPU·디스크)과 실제 측정 속도를 바탕으로 Local / Cloud 와 모델을 추천
 - **일괄 변환**: 여러 파일·폴더·드래그 앤 드롭, 파일별 진행률·취소, 실패해도 다음 파일 계속
 - **출력**: UTF-8 TXT (원본 이름 기반, 기존 파일 덮어쓰지 않음)
@@ -34,7 +35,7 @@ Rust + egui 로 만들었고, **내 PC에서(Local)** 또는 **인터넷 서비�
 설치 프로그램 무결성은 Releases 의 `SHA256SUMS.txt` 와 비교해 확인할 수 있습니다.
 
 ```powershell
-Get-FileHash .\MediaTranscriber-Setup-0.3.0.exe -Algorithm SHA256
+Get-FileHash .\MediaTranscriber-Setup-0.5.0.exe -Algorithm SHA256
 ```
 
 ## 사용법
@@ -42,6 +43,17 @@ Get-FileHash .\MediaTranscriber-Setup-0.3.0.exe -Algorithm SHA256
 1. 「파일 선택」·「폴더 선택」 또는 창으로 끌어다 놓기
 2. 모드(Auto / Local / Cloud)·모델·언어 선택
 3. 「변환 시작」 → 완료되면 결과 영역에서 「열기」·「폴더에서 보기」
+
+### Colab 으로 변환
+
+1. 엔진 「Cloud」 → 「Colab」을 고르고 「변환 시작」 → 전송 동의
+2. 앱 안에 노트북이 열리면 Google 로그인 (처음 한 번). 실행과 음성 올리기는 자동으로 진행됩니다.
+   이 노트북이 GitHub 에서 왔다는 Google 의 경고도 앱이 대신 확인합니다. 다른 창이 뜨면 직접 확인하세요.
+3. 자동으로 시작되지 않으면 「모두 실행」을 누르세요. 「파일 선택」에서 멈추면 직접 누르고, 탐색기 창이 열리면
+   「파일 경로 복사」로 복사한 경로를 붙여넣으세요.
+4. 끝나면 TXT 가 자동으로 저장됩니다. 파일이 여러 개면 하나씩 이어서 처리합니다.
+
+무료 Colab 은 노트북 화면을 우회하는 사용을 제한하며, 예고 없이 연결을 끊을 수 있습니다.
 
 ### URL 변환
 
@@ -82,6 +94,8 @@ WebView2 런타임은 Windows 11 과 대부분의 Windows 10 에 기본으로 �
   ([약관](https://ai.google.dev/gemini-api/terms)). 민감한 내용은 Local 모드를 사용하세요.
 - 로그에는 API Key 와 인식 텍스트를 남기지 않습니다.
 - **URL 변환**: 설치된 브라우저의 쿠키·로그인 정보는 앱이 읽거나 저장하지 않습니다 (브라우저 이름 또는 cookies.txt **경로**만 설정에 저장하고 yt-dlp 에 넘김).
+- **Colab**: 전송에 동의하면 앱이 노트북을 실행하고(배포할 때 확인한 커밋으로 고정) 준비한 음성을 본인의 Colab 런타임으로 올립니다. Google 로그인은 이 PC의
+  `%LOCALAPPDATA%\MediaTranscriber\data\colab` 에 유지되며 설정 → Cloud 음성 인식 → 「로그인 삭제」로 지웁니다.
 - **앱 안 브라우저**: InPrivate 모드로 열려 로그인 정보는 창이 열려 있는 동안 메모리에만 있고, 닫거나 앱을 끄면 사라집니다.
   감지한 영상 요청에서 Cookie · Referer · User-Agent · Origin 헤더만 메모리에 두고 FFmpeg 에 넘깁니다 (줄바꿈이 든 값은 버림).
   이 값은 설정·로그·파일에 남기지 않습니다. 다만 FFmpeg 실행 인자로 넘기므로 실행 중에는 같은 사용자 권한의 프로그램이 볼 수 있습니다.

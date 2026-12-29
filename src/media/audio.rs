@@ -51,16 +51,17 @@ pub fn decode_to_whisper_pcm(
     Ok(PcmAudio { samples })
 }
 
-/// [start, start+limit) 구간만 16 kHz mono f32 로 디코딩한다 (긴 파일 구간 처리, 성능 측정 샘플).
+/// [start, start+limit) 구간만 (limit 이 없으면 끝까지) 16 kHz mono f32 로 디코딩한다 (긴 파일 구간 처리, 성능 측정 샘플).
 pub fn decode_range_pcm(
     tools: &FfmpegTools,
     path: &Path,
     start: Duration,
-    limit: Duration,
+    limit: Option<Duration>,
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, MediaError> {
-    let mut samples = Vec::with_capacity((limit.as_secs_f64() * f64::from(WHISPER_SAMPLE_RATE)) as usize);
-    decode_stream(tools, path, start, Some(limit), cancel, |chunk| samples.extend_from_slice(chunk))?;
+    let expected = limit.map_or(0, |l| (l.as_secs_f64() * f64::from(WHISPER_SAMPLE_RATE)) as usize);
+    let mut samples = Vec::with_capacity(expected);
+    decode_stream(tools, path, start, limit, cancel, |chunk| samples.extend_from_slice(chunk))?;
     if samples.is_empty() {
         return Err(MediaError::EmptyAudio);
     }

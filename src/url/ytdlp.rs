@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::utils::tempfile::TempDir;
+
 use super::safety::{redact_text, redact_url, validate_url};
 
 const EXE: &str = "yt-dlp.exe";
@@ -70,11 +72,16 @@ impl Browser {
 }
 
 impl UrlAuth {
-    pub(super) fn args(&self) -> Vec<std::ffi::OsString> {
+    /// yt-dlp 는 끝날 때 쿠키 파일을 고쳐 쓰므로, 사용자의 원본 대신 `work` 안의 사본을 넘긴다.
+    pub(super) fn args(&self, work: &Path) -> Vec<std::ffi::OsString> {
         match self {
             Self::None => Vec::new(),
             Self::Browser(b) => vec!["--cookies-from-browser".into(), b.id().into()],
-            Self::CookieFile(p) => vec!["--cookies".into(), p.as_os_str().to_owned()],
+            Self::CookieFile(p) => {
+                let copy = work.join("cookies.txt");
+                let file = if std::fs::copy(p, &copy).is_ok() { copy } else { p.clone() };
+                vec!["--cookies".into(), file.into_os_string()]
+            }
         }
     }
 }
@@ -298,7 +305,9 @@ impl YtDlp {
     }
 
     pub fn version(&self) -> Result<String, UrlError> {
+        let work = scratch()?;
         let mut cmd = self.command();
+        use_temp(&mut cmd, work.path());
         cmd.arg("--version");
         let out = run_capture(cmd, &AtomicBool::new(false), Duration::from_secs(60))?;
         if !out.status.success() {
@@ -321,18 +330,28 @@ impl YtDlp {
             impersonate = opts.impersonate,
             "영상 탐색 시작"
         );
+        let work = scratch()?;
         let mut cmd = self.command();
-        cmd.args(["--dump-single-json", "--skip-download", "--socket-timeout", "30"])
+        use_temp(&mut cmd, work.path());
+        // 영상과 재생목록이 함께 적힌 주소(watch?v=…&list=…)는 그 영상만 찾는다
+        cmd.args(["--dump-single-json", "--skip-download", "--no-playlist", "--socket-timeout", "30"])
             .args(["--playlist-end", &MAX_ENTRIES.to_string()])
-            .args(auth.args())
+            .args(auth.args(work.path()))
             .args(opts.args())
             .arg("--")
             .arg(&url);
         let out = run_capture(cmd, cancel, DISCOVER_TIMEOUT)?;
-        if !out.status.success() {
-            return Err(classify_error(&out.stderr));
-        }
-        let mut videos = parse_discovery(&out.stdout, &url)?;
+        let mut videos = if out.status.success() {
+            parse_discovery(&out.stdout, &url)?
+        } else {
+            // 목록에서 일부 영상만 읽지 못해도 실패로 끝난다. 읽은 영상이 있으면 그것을 쓴다.
+            let partial = parse_playlist_part(&out.stdout, &url);
+            if partial.is_empty() {
+                return Err(classify_error(&out.stderr));
+            }
+            tracing::warn!(count = partial.len(), "일부 영상을 읽지 못함");
+            partial
+        };
         for v in &mut videos {
             v.request = opts.clone();
         }
@@ -367,6 +386,18 @@ pub(super) fn auth_kind(auth: &UrlAuth) -> &'static str {
         UrlAuth::Browser(_) => "browser-cookies",
         UrlAuth::CookieFile(_) => "cookie-file",
     }
+}
+
+/// yt-dlp 가 임시 파일을 풀 폴더. 값이 사라질 때 함께 지워진다.
+fn scratch() -> std::io::Result<TempDir> {
+    let root = crate::config::AppPaths::resolve().map_or_else(std::env::temp_dir, |p| p.temp_dir);
+    TempDir::new_in(&root, "url")
+}
+
+/// yt-dlp.exe 는 실행할 때마다 `%TEMP%` 에 약 30MB 를 풀고 정상 종료할 때만 지운다.
+/// 취소로 강제 종료해도 남지 않도록, 끝나면 지워지는 폴더에 풀게 한다.
+pub(super) fn use_temp(cmd: &mut Command, dir: &Path) {
+    cmd.env("TEMP", dir).env("TMP", dir);
 }
 
 pub(super) struct Captured {
@@ -428,7 +459,9 @@ pub(super) fn spawn_tail_reader(mut s: impl Read + Send + 'static, keep: usize) 
     })
 }
 
+/// yt-dlp.exe 는 실제 작업을 자식 프로세스에서 하므로 함께 끝낸다.
 pub(super) fn kill(child: &mut Child) {
+    super::extract::terminate(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -470,6 +503,16 @@ pub(super) fn classify_error(stderr: &[u8]) -> UrlError {
 }
 
 // ---------------------------------------------------------------- JSON 해석
+
+/// 실패로 끝난 탐색의 출력에서 읽을 수 있는 목록 항목만
+fn parse_playlist_part(json: &[u8], source_url: &str) -> Vec<UrlVideo> {
+    match serde_json::from_slice::<Value>(json) {
+        Ok(v) if v.get("_type").and_then(Value::as_str) == Some("playlist") => {
+            parse_discovery(json, source_url).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
 
 fn parse_discovery(json: &[u8], source_url: &str) -> Result<Vec<UrlVideo>, UrlError> {
     let root: Value = serde_json::from_slice(json).map_err(|e| UrlError::Parse(e.to_string()))?;
@@ -607,10 +650,60 @@ mod tests {
     }
 
     #[test]
+    fn failed_playlist_keeps_readable_entries() {
+        let json = r#"{"_type":"playlist","entries":[null,{"id":"b","title":"둘째","playlist_index":2}]}"#;
+        let v = parse_playlist_part(json.as_bytes(), "https://e.com/l");
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].title.as_str(), v[0].playlist_index), ("둘째", Some(2)));
+        assert!(parse_playlist_part(b"null", "https://e.com/l").is_empty());
+        assert!(parse_playlist_part(b"", "https://e.com/l").is_empty());
+    }
+
+    #[test]
+    fn cookie_file_is_copied_not_shared() {
+        let work = scratch().expect("scratch");
+        let original = work.path().join("원본.txt");
+        std::fs::write(&original, "x").expect("write");
+        let args = UrlAuth::CookieFile(original.clone()).args(work.path());
+        assert_eq!(Path::new(&args[1]), work.path().join("cookies.txt"));
+        assert_eq!(std::fs::read(&original).expect("read"), b"x");
+    }
+
+    /// 강제 종료한 yt-dlp 가 임시 파일을 남기지 않는다 (yt-dlp 가 설치돼 있을 때만)
+    #[test]
+    fn killed_ytdlp_leaves_nothing() {
+        let Some(paths) = crate::config::AppPaths::resolve() else { return };
+        let Ok(y) = YtDlp::locate(Some(&paths.ytdlp_dir)) else { return };
+        let work = scratch().expect("scratch");
+        let dir = work.path().to_path_buf();
+        let mut cmd = y.command();
+        use_temp(&mut cmd, work.path());
+        cmd.arg("--version");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (watch, flag) = (dir.clone(), std::sync::Arc::clone(&cancel));
+        // 파일을 풀기 시작하면 취소한다
+        let watcher = std::thread::spawn(move || {
+            for _ in 0..300 {
+                if std::fs::read_dir(&watch).is_ok_and(|mut d| d.next().is_some()) {
+                    flag.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+        let result = run_capture(cmd, &cancel, Duration::from_secs(30));
+        assert!(watcher.join().expect("join"), "지정한 폴더에 풀지 않음");
+        assert!(matches!(result, Err(UrlError::Cancelled)));
+        drop(work);
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn auth_args_never_contain_cookie_values() {
-        assert!(UrlAuth::None.args().is_empty());
-        assert_eq!(UrlAuth::Browser(Browser::Edge).args(), vec!["--cookies-from-browser", "edge"]);
-        let a = UrlAuth::CookieFile(PathBuf::from(r"C:\내 쿠키\cookies.txt")).args();
+        assert!(UrlAuth::None.args(Path::new(".")).is_empty());
+        assert_eq!(UrlAuth::Browser(Browser::Edge).args(Path::new(".")), vec!["--cookies-from-browser", "edge"]);
+        let a = UrlAuth::CookieFile(PathBuf::from(r"C:\내 쿠키\cookies.txt")).args(Path::new("."));
         assert_eq!(a[0], "--cookies");
     }
 }

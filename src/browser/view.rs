@@ -1,6 +1,7 @@
 //! 앱 창 안에 붙는 WebView2 브라우저 (Windows).
 //!
 //! - InPrivate(시크릿) 모드: 로그인 정보·쿠키는 이 창이 살아 있는 동안 메모리에만 있고, 닫으면 사라진다.
+//! - Colab 용 브라우저([`BrowserView::create_colab`])만 로그인을 디스크에 유지하고, 기다리는 TXT 만 받는다.
 //! - 새 창 요청은 같은 창에서 열고, 파일 다운로드와 http(s) 밖의 주소(file: 등)는 막는다.
 //! - 응답 이벤트에서 미디어 요청을 골라 `CaptureState` 에 넣는다 (주소·헤더는 로그에 남기지 않는다).
 //! - 페이지가 DRM 재생(EME)을 요청하면 기록해 두고, 그 페이지의 영상은 처리하지 않는다.
@@ -13,6 +14,7 @@ use windows::core::{BOOL, Interface, PWSTR};
 use wry::{WebView, WebViewBuilder, WebViewExtWindows};
 
 use super::capture::{CaptureState, Response};
+use crate::task::colab::ColabLink;
 
 /// 페이지의 DRM 재생 요청(EME)을 앱에 알리는 스크립트. 재생 자체는 그대로 둔다.
 const DRM_PROBE: &str = r#"
@@ -30,6 +32,8 @@ pub struct BrowserView {
     webview: WebView,
     visible: bool,
     bounds: Option<[i32; 4]>,
+    /// Colab 용 브라우저에만 있다
+    file_chooser: Option<super::file_chooser::FileChooser>,
 }
 
 /// WebView2 런타임 버전 (없으면 오류)
@@ -50,6 +54,7 @@ impl BrowserView {
     pub fn create(
         frame: &eframe::Frame,
         ctx: &egui::Context,
+        context: &mut wry::WebContext,
         start_url: &str,
         shared: Arc<Mutex<CaptureState>>,
         rect: egui::Rect,
@@ -59,7 +64,7 @@ impl BrowserView {
         let (title_state, title_ctx) = (Arc::clone(&shared), ctx.clone());
         let (load_state, load_ctx) = (Arc::clone(&shared), ctx.clone());
         let (popup_state, popup_ctx) = (Arc::clone(&shared), ctx.clone());
-        let builder = WebViewBuilder::new()
+        let builder = WebViewBuilder::new_with_web_context(context)
             .with_url(if allowed_navigation(start_url) { start_url } else { "about:blank" })
             .with_incognito(true)
             .with_bounds(to_wry(rect, ppp))
@@ -102,7 +107,64 @@ impl BrowserView {
             return Err(format!("영상 감지를 시작하지 못했습니다: {e}"));
         }
         tracing::info!("앱 안 브라우저 열림");
-        Ok(Self { webview, visible: true, bounds: None })
+        Ok(Self { webview, visible: true, bounds: None, file_chooser: None })
+    }
+
+    /// Colab 노트북용. 로그인은 `context` 의 폴더에 남고, 영상 감지는 하지 않는다.
+    pub fn create_colab(
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        context: &mut wry::WebContext,
+        link: Arc<ColabLink>,
+        rect: egui::Rect,
+    ) -> Result<Self, String> {
+        let (popup_link, popup_ctx) = (Arc::clone(&link), ctx.clone());
+        let (done_link, file_link) = (Arc::clone(&link), Arc::clone(&link));
+        let webview = WebViewBuilder::new_with_web_context(context)
+            .with_url(crate::task::colab::NOTEBOOK_URL)
+            .with_bounds(to_wry(rect, ctx.pixels_per_point()))
+            .with_navigation_handler(|url: String| allowed_navigation(&url))
+            .with_new_window_req_handler(move |url, _| {
+                if allowed_navigation(&url) {
+                    popup_link.request_nav(url);
+                    popup_ctx.request_repaint();
+                }
+                wry::NewWindowResponse::Deny
+            })
+            // 파일을 이어서 변환하면 같은 페이지가 여러 번 내려받는다 (받을 파일은 아래에서 고른다)
+            .with_permission_handler(|kind| match kind {
+                wry::PermissionKind::AutomaticDownloads => wry::PermissionResponse::Allow,
+                _ => wry::PermissionResponse::Default,
+            })
+            .with_download_started_handler(move |url, path| {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match link.accept(&url, &name) {
+                    Some(target) => {
+                        tracing::info!("Colab 결과 받는 중");
+                        *path = target;
+                        true
+                    }
+                    None => {
+                        // 주소에 내용이 들어 있을 수 있어(data:) 출처만 남긴다
+                        let origin: String = url.trim_start_matches("blob:").split('/').take(3).collect::<Vec<_>>().join("/").chars().take(80).collect();
+                        let origin = if origin.starts_with("http") { origin } else { "(기타)".to_owned() };
+                        tracing::warn!(%origin, "Colab 브라우저의 다른 다운로드를 막음");
+                        false
+                    }
+                }
+            })
+            .with_download_completed_handler(move |_, path, success| {
+                tracing::info!(success, "Colab 결과 받기 끝");
+                done_link.finish(path.as_deref(), success);
+            })
+            .build_as_child(frame)
+            .map_err(|e| e.to_string())?;
+        // 실패해도 탐색기 창으로 직접 고를 수 있으므로 계속한다
+        let file_chooser = super::file_chooser::install(&webview.webview(), file_link)
+            .inspect_err(|e| tracing::warn!(error = %e, "Colab 파일 자동 선택을 쓸 수 없음"))
+            .ok();
+        tracing::info!("Colab 브라우저 열림");
+        Ok(Self { webview, visible: true, bounds: None, file_chooser })
     }
 
     pub fn set_bounds(&mut self, rect: egui::Rect, ppp: f32) {
@@ -129,6 +191,20 @@ impl BrowserView {
         }
     }
 
+    /// 노트북을 실행하고, 음성 파일을 기다리면 준비한 음성을 올린다 (Colab 용).
+    pub fn drive_notebook(&self, stem: &str) -> Option<(super::NotebookState, std::time::Duration, bool)> {
+        let chooser = self.file_chooser.as_ref()?;
+        let progress = chooser.drive(stem);
+        chooser.click_upload();
+        Some(progress)
+    }
+
+    pub fn stop_notebook(&self) {
+        if let Some(chooser) = &self.file_chooser {
+            chooser.stop();
+        }
+    }
+
     pub fn back(&self) {
         let _ = self.webview.evaluate_script("history.back()");
     }
@@ -149,7 +225,7 @@ impl BrowserView {
 
 impl Drop for BrowserView {
     fn drop(&mut self) {
-        tracing::info!("앱 안 브라우저 닫힘 (로그인 정보 삭제)");
+        tracing::info!("앱 안 브라우저 닫힘");
     }
 }
 

@@ -123,7 +123,7 @@ fn sections(ui: &mut egui::Ui, state: &mut AppState) {
                 theme::segmented(
                     ui,
                     &mut state.settings.cloud.provider,
-                    &[(CloudProvider::OpenAi, "OpenAI"), (CloudProvider::Gemini, "Google Gemini")],
+                    &[(CloudProvider::Colab, "Colab"), (CloudProvider::OpenAi, "OpenAI"), (CloudProvider::Gemini, "Google Gemini")],
                     true,
                 );
                 if before != state.settings.cloud.provider {
@@ -146,6 +146,16 @@ fn sections(ui: &mut egui::Ui, state: &mut AppState) {
                     .color(theme::WARN),
                 );
                 ui.end_row();
+            }
+
+            if provider == CloudProvider::Colab {
+                label_col(ui, "Google 로그인");
+                let idle = !state.has_active_jobs() && !state.colab.forgetting;
+                if ui.add_enabled(idle, egui::Button::new("로그인 삭제")).clicked() {
+                    state.colab.forget_requested = true;
+                }
+                ui.end_row();
+                return;
             }
 
             label_col(ui, "API Key");

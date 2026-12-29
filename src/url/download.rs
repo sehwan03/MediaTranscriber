@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::extract::watch_cancel;
 use super::safety::{redact_url, safe_file_stem, validate_url};
-use super::ytdlp::{UrlAuth, UrlError, UrlVideo, YtDlp, auth_kind, classify_error, spawn_tail_reader};
+use super::ytdlp::{UrlAuth, UrlError, UrlVideo, YtDlp, auth_kind, classify_error, spawn_tail_reader, use_temp};
 use crate::media::FfmpegTools;
 use crate::utils::tempfile::TempDir;
 
@@ -52,6 +52,7 @@ pub fn download_video(
     tracing::info!(url = %redact_url(&url), index = ?index, auth = auth_kind(auth), "영상 받기 시작");
 
     let mut y = ytdlp.command();
+    use_temp(&mut y, work.path());
     y.args(["--quiet", "--progress", "--newline", "--no-part", "--no-simulate", "--socket-timeout", "30"])
         .args(["-f", "bv*+ba/b", "--merge-output-format", "mp4/mkv"])
         .args(["--progress-template", "download:MT %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s"])
@@ -72,7 +73,7 @@ pub fn download_video(
     }
     let mut request = video.request.clone();
     request.referer = referer;
-    y.args(auth.args()).args(request.args()).arg("--").arg(&url);
+    y.args(auth.args(work.path())).args(request.args()).arg("--").arg(&url);
 
     let mut child = y
         .stdout(Stdio::piped())
@@ -228,8 +229,11 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to).inspect_err(|_| {
-        let _ = std::fs::remove_file(to);
+    // 복사가 중간에 끊겨도 완성된 것처럼 보이는 파일이 남지 않게 다른 이름으로 복사한다
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
     })?;
     let _ = std::fs::remove_file(from);
     Ok(())

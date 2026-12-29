@@ -3,8 +3,8 @@
 //! 판단 순서
 //! 1. 메모리: 선택 모델이 현재 사용 가능 RAM 에 들어가는지 (안 되면 들어가는 더 작은 모델 제안)
 //!    1-1. 품질: 한국어(또는 자동 감지)에서 Base/Small/Medium 을 고른 경우, 사양이 충분하고
-//!         large-v3-turbo-q5_0 이 설치돼 있으면 그것을 우선 사용한다 (Medium 보다 작고 빠르며 더 정확).
-//!         설치돼 있지 않으면 바꾸지 않고 다운로드를 권하는 이유만 남긴다 (무단 대용량 다운로드 없음).
+//!    large-v3-turbo-q5_0 이 설치돼 있으면 그것을 우선 사용한다 (Medium 보다 작고 빠르며 더 정확).
+//!    설치돼 있지 않으면 바꾸지 않고 다운로드를 권하는 이유만 남긴다 (무단 대용량 다운로드 없음).
 //! 2. 설치/디스크: 모델이 없으면 다운로드 가능한 공간이 있는지
 //! 3. 속도: 측정값(없으면 추정치) 기준 실시간보다 느리면 Cloud 를 추천
 //! 4. Cloud 는 API Key 가 있을 때만 추천한다. 없으면 Local 로 진행하되 이유를 보여준다.
@@ -64,6 +64,8 @@ pub struct SelectorInput<'a> {
     pub longest_audio: Duration,
     pub cloud_ready: bool,
     pub cloud_name: &'a str,
+    /// 사용자가 직접 실행해야 하는 공급자(Colab)라 Auto 가 고르지 않는지
+    pub cloud_manual: bool,
 }
 
 pub fn recommend(input: &SelectorInput<'_>) -> Recommendation {
@@ -145,11 +147,19 @@ pub fn recommend(input: &SelectorInput<'_>) -> Recommendation {
             Choice::Cloud
         }
         (Some(l), true, false) => {
-            reasons.push(format!("Cloud 를 쓰려면 {} API Key 가 필요 — 로컬로 진행", input.cloud_name));
+            reasons.push(if input.cloud_manual {
+                format!("더 빠르게 하려면 Cloud 에서 {} 선택", input.cloud_name)
+            } else {
+                format!("Cloud 를 쓰려면 {} API Key 가 필요 — 로컬로 진행", input.cloud_name)
+            });
             Choice::Local { model: l.model }
         }
         (None, _, false) => {
-            reasons.push(format!("로컬 실행 불가, Cloud 는 {} API Key 가 필요", input.cloud_name));
+            reasons.push(if input.cloud_manual {
+                format!("로컬 실행 불가, Cloud 에서 {} 선택", input.cloud_name)
+            } else {
+                format!("로컬 실행 불가, Cloud 는 {} API Key 가 필요", input.cloud_name)
+            });
             Choice::Unavailable
         }
     };
@@ -238,6 +248,7 @@ mod tests {
             longest_audio: Duration::from_secs(1800),
             cloud_ready,
             cloud_name: "OpenAI",
+            cloud_manual: false,
         })
     }
 

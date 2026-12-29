@@ -85,7 +85,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
 pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     // explorer.exe 는 성공해도 종료 코드 1 을 반환하는 경우가 있어 spawn 결과만 확인한다.
-    std::process::Command::new("explorer").arg(dir).spawn().map(|_| ())
+    explorer(dir)
+}
+
+/// 쉼표가 있는 경로도 그대로 열리도록 항상 따옴표로 감싼다 (탐색기는 쉼표를 구분자로 본다).
+fn explorer(path: &Path) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    cmd.arg(path);
+    cmd.spawn().map(|_| ())
 }
 
 /// 기본 연결 프로그램(메모장 등)으로 연다. 셸(cmd /c start)을 거치지 않는다.
@@ -93,7 +106,7 @@ pub fn open_file(path: &Path) -> std::io::Result<()> {
     if !path.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "결과 파일이 삭제되었거나 이동되었습니다"));
     }
-    std::process::Command::new("explorer").arg(path).spawn().map(|_| ())
+    explorer(path)
 }
 
 /// 탐색기에서 파일을 선택한 상태로 연다.

@@ -3,3 +3,7 @@
 /resources/models/*.bin
 /resources/ffmpeg/*.exe
 /dist
+
+# 앱 안 브라우저 데이터 (로그인 쿠키가 들어 있을 수 있음)
+EBWebView/
+*.WebView2/

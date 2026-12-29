@@ -41,6 +41,8 @@ pub struct MediaTranscriberApp {
     url_rx: Receiver<UrlEvent>,
     /// 탐색 요청 번호 (취소 후 늦게 도착한 이전 결과를 무시)
     discover_gen: u64,
+    /// 여유 메모리를 마지막으로 다시 읽은 때
+    ram_checked: Option<std::time::Instant>,
     /// 영상 받기 작업 스레드 (처음 요청할 때 만든다. 한 번에 하나씩 받는다)
     download_jobs: Option<Sender<DownloadJob>>,
     download_tx: Sender<DownloadEvent>,
@@ -48,6 +50,43 @@ pub struct MediaTranscriberApp {
     /// 앱 안 브라우저 (WebView2). 화면 상태는 `state.url_ui.browser`.
     #[cfg(windows)]
     browser: Option<crate::browser::BrowserView>,
+    #[cfg(windows)]
+    browser_context: Option<wry::WebContext>,
+    /// Colab 용 브라우저 (로그인 유지). 필드 순서대로 WebView 가 먼저 사라진다.
+    #[cfg(windows)]
+    colab_view: Option<crate::browser::BrowserView>,
+    #[cfg(windows)]
+    colab_context: Option<wry::WebContext>,
+    /// 노트북의 실행·업로드 버튼을 마지막으로 확인한 때
+    #[cfg(windows)]
+    colab_checked: Option<std::time::Instant>,
+    /// 로그인 삭제 스레드 (성공 여부)
+    #[cfg(windows)]
+    colab_cleanup: Option<std::thread::JoinHandle<bool>>,
+}
+
+#[cfg(windows)]
+const NO_WEBVIEW2: &str = "이 PC에 Microsoft Edge WebView2 런타임이 없습니다. 아래 주소에서 설치한 뒤 다시 시도하세요.";
+
+/// WebView2 프로세스가 끝나며 파일을 놓을 때까지 잠깐 기다리며 지운다.
+#[cfg(windows)]
+fn remove_dir_with_retry(dir: &std::path::Path) -> bool {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e) => tracing::debug!(error = %e, "Colab 브라우저 폴더 삭제 재시도"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+/// 쌓인 파일을 정리하고 브라우저 데이터 폴더를 연다.
+#[cfg(windows)]
+fn web_context(dir: &std::path::Path) -> wry::WebContext {
+    crate::browser::profile::trim(dir);
+    wry::WebContext::new(Some(dir.to_path_buf()))
 }
 
 struct DownloadJob {
@@ -68,6 +107,8 @@ enum UrlEvent {
     YtDlp(Result<String, String>),
     InstallProgress(u64, u64),
     InstallFinished(Result<String, String>),
+    /// 작업 스레드가 예기치 않게 끝남
+    Crashed,
     Discovered { generation: u64, result: Result<Vec<UrlVideo>, UrlError> },
 }
 
@@ -111,7 +152,7 @@ impl MediaTranscriberApp {
         let models = ModelWorker::new(move || repaint_ctx.request_repaint());
 
         // 사용자가 이전에 "이 PC에 기억"을 선택한 경우에만 저장된 키가 있다.
-        for provider in CloudProvider::ALL {
+        for provider in CloudProvider::ALL.into_iter().filter(|p| p.uses_api_key()) {
             match secret::load_api_key(provider) {
                 Ok(Some(key)) => {
                     let slot = state.key_slot_mut(provider);
@@ -140,10 +181,19 @@ impl MediaTranscriberApp {
         }
 
         // 지난 실행이 비정상 종료로 남긴 URL 임시 오디오 정리
-        let removed = crate::utils::tempfile::cleanup_stale(&state.paths.temp_dir, "url");
+        let removed = crate::utils::tempfile::cleanup_stale(&state.paths.temp_dir, "url")
+            + crate::utils::tempfile::cleanup_stale(&state.paths.temp_dir, "colab");
         if removed > 0 {
             tracing::info!(removed, "이전 실행의 임시 파일 정리");
         }
+        for dir in [&state.paths.models_dir, &state.paths.ffmpeg_dir, &state.paths.ytdlp_dir] {
+            let removed = crate::speech::model::cleanup_parts(dir, std::time::Duration::from_secs(120));
+            if removed > 0 {
+                tracing::info!(removed, "받다 만 파일 정리");
+            }
+        }
+        #[cfg(windows)]
+        crate::browser::profile::remove_legacy();
 
         let mut app = Self {
             state,
@@ -160,11 +210,22 @@ impl MediaTranscriberApp {
             url_tx,
             url_rx,
             discover_gen: 0,
+            ram_checked: None,
             download_jobs: None,
             download_tx,
             download_rx,
             #[cfg(windows)]
             browser: None,
+            #[cfg(windows)]
+            browser_context: None,
+            #[cfg(windows)]
+            colab_view: None,
+            #[cfg(windows)]
+            colab_context: None,
+            #[cfg(windows)]
+            colab_checked: None,
+            #[cfg(windows)]
+            colab_cleanup: None,
         };
         // 최초 실행 시 하드웨어 검사 (백그라운드)
         app.collect_system_info(&cc.egui_ctx);
@@ -257,6 +318,15 @@ impl MediaTranscriberApp {
                             self.state.set_status(StatusLevel::Info, format!("URL 변환 구성 요소 설치 완료 ({version})"));
                         }
                         Err(msg) => self.state.set_status(StatusLevel::Error, format!("URL 변환 구성 요소 설치 실패: {msg}")),
+                    }
+                }
+                UrlEvent::Crashed => {
+                    u.ytdlp_install = None;
+                    if matches!(u.ytdlp, ToolStatus::Checking) {
+                        u.ytdlp = ToolStatus::Missing("확인 중 오류가 발생했습니다".to_owned());
+                    }
+                    if matches!(u.discovery, Discovery::Running { .. }) {
+                        u.discovery = Discovery::Failed("영상을 찾는 중 오류가 발생했습니다".to_owned());
                     }
                 }
                 UrlEvent::Discovered { generation, result } => {
@@ -385,12 +455,16 @@ impl MediaTranscriberApp {
     fn sync_browser_maximize(&mut self, ctx: &egui::Context) -> bool {
         let here = self.state.view == View::Main
             && self.state.input_mode == crate::app::InputMode::Url
-            && self.state.url_ui.browser.open;
+            && self.state.url_ui.browser.open
+            && !self.state.colab.open;
+        let colab = &mut self.state.colab;
+        colab.maximized &= self.state.view == View::Main && colab.open;
         let b = &mut self.state.url_ui.browser;
         if b.maximized && !here {
             b.maximized = false;
         }
-        if b.maximized {
+        let maximized = b.maximized || colab.maximized;
+        if maximized {
             if b.window_was_maximized.is_none() {
                 let was = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 b.window_was_maximized = Some(was);
@@ -403,7 +477,7 @@ impl MediaTranscriberApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
-        b.maximized
+        maximized
     }
 
     /// 앱 안 브라우저: 만들기·자리 맞추기·숨기기·명령 처리
@@ -427,9 +501,10 @@ impl MediaTranscriberApp {
             return;
         }
         if self.browser.is_none() && b.error.is_none() && let Some(rect) = rect {
+            let context = self.browser_context.get_or_insert_with(|| web_context(&self.state.paths.browser_dir));
             let created = crate::browser::runtime_version()
-                .map_err(|_| "이 PC에 Microsoft Edge WebView2 런타임이 없습니다. 아래 주소에서 설치한 뒤 다시 시도하세요.".to_owned())
-                .and_then(|_| crate::browser::BrowserView::create(frame, ctx, &b.address, std::sync::Arc::clone(&b.captured), rect));
+                .map_err(|_| NO_WEBVIEW2.to_owned())
+                .and_then(|_| crate::browser::BrowserView::create(frame, ctx, context, &b.address, std::sync::Arc::clone(&b.captured), rect));
             match created {
                 Ok(view) => self.browser = Some(view),
                 Err(e) => {
@@ -463,6 +538,106 @@ impl MediaTranscriberApp {
                 BrowserCommand::Reload => view.reload(),
                 BrowserCommand::Close => {}
             }
+        }
+    }
+
+    /// Colab 브라우저: 작업이 노트북을 기다리면 열고, 끝나면 숨긴다.
+    #[cfg(windows)]
+    fn sync_colab(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        use crate::app::BrowserCommand;
+        if self.colab_cleanup.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = self.colab_cleanup.take()
+        {
+            if handle.join().unwrap_or(false) {
+                self.state.set_status(StatusLevel::Info, "Colab 로그인을 삭제했습니다.");
+            } else {
+                self.state.set_status(StatusLevel::Error, "Colab 로그인을 삭제하지 못했습니다. 앱을 다시 켠 뒤 시도하세요.");
+            }
+        }
+        let main_view = self.state.view == View::Main && self.state.consent_pending.is_none();
+        let c = &mut self.state.colab;
+        match c.link.waiting() {
+            Some(w) if c.shown.as_ref() != Some(&w.stem) => {
+                c.shown = Some(w.stem);
+                c.open = true;
+                ctx.request_repaint();
+            }
+            None if c.shown.is_some() => {
+                c.shown = None;
+                c.note = None;
+                // 결과를 받지 못하고 끝났으면(취소) 노트북 실행도 멈춘다
+                if !c.link.take_delivered() && let Some(view) = &self.colab_view {
+                    view.stop_notebook();
+                }
+                c.open = false;
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+        if std::mem::take(&mut c.forget_requested) && self.colab_cleanup.is_none() {
+            self.colab_view = None;
+            self.colab_context = None;
+            c.open = false;
+            let (dir, ctx) = (self.state.paths.colab_dir.clone(), ctx.clone());
+            self.colab_cleanup = std::thread::Builder::new()
+                .name("colab-forget".to_owned())
+                .spawn(move || {
+                    let ok = remove_dir_with_retry(&dir);
+                    ctx.request_repaint();
+                    ok
+                })
+                .inspect_err(|e| tracing::error!(error = %e, "로그인 삭제 스레드 생성 실패"))
+                .ok();
+        }
+        c.forgetting = self.colab_cleanup.is_some();
+        let rect = c.rect.take().filter(|_| main_view && c.open && !c.forgetting);
+        let commands = std::mem::take(&mut c.commands);
+        if self.colab_view.is_none() && c.error.is_none() && let Some(rect) = rect {
+            let context = self.colab_context.get_or_insert_with(|| web_context(&self.state.paths.colab_dir));
+            let created = crate::browser::runtime_version()
+                .map_err(|_| NO_WEBVIEW2.to_owned())
+                .and_then(|_| crate::browser::BrowserView::create_colab(frame, ctx, context, Arc::clone(&c.link), rect));
+            match created {
+                Ok(view) => self.colab_view = Some(view),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Colab 브라우저를 열 수 없음");
+                    c.error = Some(e);
+                }
+            }
+        }
+        c.alive = self.colab_view.is_some();
+        let Some(view) = self.colab_view.as_mut() else { return };
+        if let Some(wait) = c.link.waiting() {
+            const INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+            if self.colab_checked.is_none_or(|t| t.elapsed() >= INTERVAL) {
+                self.colab_checked = Some(std::time::Instant::now());
+                c.note = view.drive_notebook(&wait.stem).map(|(s, t, up)| colab_note(s, t, up));
+            }
+            ctx.request_repaint_after(INTERVAL);
+        }
+        match rect {
+            Some(rect) => {
+                view.set_bounds(rect, ctx.pixels_per_point());
+                view.set_visible(true);
+                if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))) {
+                    view.focus_app();
+                }
+            }
+            None => view.set_visible(false),
+        }
+        for command in commands.into_iter().chain(c.link.take_nav().map(BrowserCommand::Navigate)) {
+            if let BrowserCommand::Navigate(url) = command {
+                view.navigate(&url);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_colab(&mut self, _frame: &eframe::Frame, _ctx: &egui::Context) {
+        let c = &mut self.state.colab;
+        c.open = c.link.waiting().is_some();
+        if c.open && c.error.is_none() {
+            c.error = Some("앱 안 브라우저는 Windows 에서만 지원합니다.".to_owned());
         }
     }
 
@@ -588,7 +763,8 @@ impl MediaTranscriberApp {
     fn spawn_url_thread(&self, ctx: &egui::Context, name: &str, work: impl FnOnce() -> UrlEvent + Send + 'static) {
         let (tx, ctx) = (self.url_tx.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
-            let _ = tx.send(work());
+            let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(UrlEvent::Crashed);
+            let _ = tx.send(event);
             ctx.request_repaint();
         });
         if let Err(err) = spawned {
@@ -604,6 +780,20 @@ impl MediaTranscriberApp {
         if let Ok(release) = self.update_rx.try_recv() {
             self.state.update = Some(release);
         }
+        // 메모리가 부족해 시작할 수 없는 동안에는 여유 메모리를 다시 확인한다
+        if self.state.settings.engine_mode == crate::config::EngineMode::Auto
+            && !self.state.has_active_jobs()
+            && self.state.recommendation().is_some_and(|r| r.choice == crate::engine_selector::Choice::Unavailable)
+        {
+            const INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+            if self.ram_checked.is_none_or(|t| t.elapsed() >= INTERVAL) {
+                self.ram_checked = Some(std::time::Instant::now());
+                if let (Some(profile), Some(avail)) = (self.state.system.as_mut(), crate::system::memory::available_ram()) {
+                    profile.available_ram = avail;
+                }
+            }
+            ctx.request_repaint_after(INTERVAL);
+        }
         if std::mem::take(&mut self.state.system_refresh_requested) {
             self.collect_system_info(ctx);
         }
@@ -614,6 +804,7 @@ impl MediaTranscriberApp {
                 return;
             }
             let job = BenchmarkJob {
+                language: self.state.settings.language,
                 model,
                 model_path: crate::speech::model::model_path(&self.state.paths.models_dir, model),
                 sample: self.state.benchmark_sample(),
@@ -681,6 +872,9 @@ impl MediaTranscriberApp {
             self.state.apply_task_event(event);
         }
         if std::mem::take(&mut self.state.start_requested) {
+            // 동의는 이번 시작에만 쓴다. 시작하지 못하고 남으면 다음 전송이 묻지 않고 진행된다.
+            let consented = std::mem::take(&mut self.state.consent_given);
+            let shown = self.state.consent_target.take();
             // Auto 판단 직전에 사용 가능 RAM 을 다시 읽는다 (가벼운 호출).
             if let (Some(profile), Some(avail)) = (self.state.system.as_mut(), crate::system::memory::available_ram()) {
                 profile.available_ram = avail;
@@ -690,8 +884,17 @@ impl MediaTranscriberApp {
                 return;
             }
             // Cloud 는 파일을 외부 서버로 보내므로 매번 사용자 동의를 받는다.
-            if self.state.uses_cloud() && !std::mem::take(&mut self.state.consent_given) {
-                self.state.consent_pending = Some(self.state.startable_summary());
+            if self.state.uses_cloud() {
+                let target = self.state.cloud_target();
+                if !consented || shown.as_ref() != Some(&target) {
+                    self.state.consent_pending = Some(self.state.startable_summary());
+                    self.state.consent_target = Some(target);
+                    self.state.consent_checked = false;
+                    return;
+                }
+            }
+            if let Err(e) = crate::output::txt::check_writable(self.state.output_dir()) {
+                self.state.set_status(StatusLevel::Error, format!("저장 폴더에 쓸 수 없습니다. 저장 위치를 바꾸세요. ({e})"));
                 return;
             }
             let jobs = self.state.build_jobs();
@@ -752,7 +955,13 @@ impl eframe::App for MediaTranscriberApp {
         if self.sync_browser_maximize(ui.ctx()) {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(8, 8)))
-                .show(ui, |ui| ui::browser_panel::show(ui, &mut self.state));
+                .show(ui, |ui| {
+                    if self.state.colab.maximized {
+                        ui::colab_panel::show(ui, &mut self.state);
+                    } else {
+                        ui::browser_panel::show(ui, &mut self.state);
+                    }
+                });
         } else {
             main_panels(ui, &mut self.state);
         }
@@ -768,6 +977,7 @@ impl eframe::App for MediaTranscriberApp {
         self.sync_ffmpeg_install(ui.ctx());
         self.sync_url(ui.ctx());
         self.sync_browser(frame, ui.ctx());
+        self.sync_colab(frame, ui.ctx());
         self.sync_downloads(ui.ctx());
         self.state.persist_settings_if_changed();
     }
@@ -775,6 +985,17 @@ impl eframe::App for MediaTranscriberApp {
     /// 종료 시 진행 중인 작업을 취소해 FFmpeg/추론이 즉시 멈추도록 한다.
     /// 이미 저장된 TXT 파일은 그대로 남는다.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let discovering = matches!(self.state.url_ui.discovery, Discovery::Running { .. });
+        let busy = discovering
+            || self.state.has_active_downloads()
+            || self.state.has_active_jobs()
+            || !self.state.model_ops.is_empty()
+            || self.state.ffmpeg_install.is_some()
+            || self.state.url_ui.ytdlp_install.is_some();
+        #[cfg(windows)]
+        if self.state.colab.link.waiting().is_some() && let Some(view) = &self.colab_view {
+            view.stop_notebook();
+        }
         self.state.cancel_all();
         for op in &self.state.model_ops {
             op.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -788,12 +1009,31 @@ impl eframe::App for MediaTranscriberApp {
         if let Discovery::Running { cancel } = &self.state.url_ui.discovery {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.state.has_active_downloads() {
+        if busy {
             self.state.cancel_downloads();
-            // 받는 프로세스가 끝나고 받던 조각이 지워질 시간을 잠깐 준다 (남으면 다음 실행 때 정리)
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            // 받는 프로세스가 끝나고 받던 조각·임시 음성이 지워질 시간을 잠깐 준다 (남으면 다음 실행 때 정리)
+            std::thread::sleep(std::time::Duration::from_millis(1000));
         }
         tracing::info!("종료 요청: 진행 중인 작업 취소");
+    }
+}
+
+/// Colab 화면 아래의 진행 안내. 둘째 값은 사용자가 할 일이 있는지.
+#[cfg(windows)]
+fn colab_note(state: crate::browser::NotebookState, elapsed: std::time::Duration, uploaded: bool) -> (&'static str, bool) {
+    use crate::browser::NotebookState as N;
+    let slow = elapsed.as_secs() >= 60;
+    match state {
+        N::Login => ("로그인하면 자동으로 시작됩니다", false),
+        N::Confirm => ("Colab 창을 확인하세요", true),
+        N::Ended => ("결과 없이 끝났습니다. 「노트북 다시 열기」를 누르세요", true),
+        N::Loading | N::Connecting | N::Clearing if slow => ("응답이 없습니다. 「노트북 다시 열기」를 누르세요", true),
+        N::Loading => ("노트북 여는 중…", false),
+        N::Connecting => ("연결 중…", false),
+        N::Clearing => ("이전 실행 정리 중…", false),
+        N::Running if uploaded => ("변환 중…", false),
+        N::Running if slow => ("음성을 올리지 못했습니다. 「파일 선택」을 누르세요", true),
+        N::Running => ("준비 중…", false),
     }
 }
 
@@ -830,6 +1070,16 @@ fn consent_dialog(ctx: &egui::Context, state: &mut AppState) {
                      사람 검토자가 읽을 수 있습니다 (Gemini API 약관).",
                 );
                 ui.label("• 무료 등급은 EEA·영국·스위스 사용자 대상 서비스에 사용할 수 없습니다.");
+            }
+            CloudProvider::Colab => {
+                ui.label("• 본인 Google 계정의 Colab 사용량이 쓰입니다.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("• 앱이 GitHub의 노트북을 실행하고 Google의 경고 창도 대신 확인합니다.");
+                    ui.hyperlink_to("노트북 보기", crate::task::colab::NOTEBOOK_URL);
+                });
+                ui.label("• 무료 Colab은 제한되거나 연결이 끊길 수 있습니다.");
+                ui.label("• Google 로그인은 이 PC에 저장됩니다. 설정에서 삭제할 수 있습니다.");
             }
         }
         ui.label("• 민감하거나 개인적인 내용이 있다면 Local 모드를 사용하세요.");
@@ -1011,7 +1261,13 @@ fn main_panels(ui: &mut egui::Ui, state: &mut AppState) {
                 });
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 20, right: 8, top: 16, bottom: 12 }))
-                .show(ui, |ui| ui::file_panel::show(ui, state));
+                .show(ui, |ui| {
+                    if state.colab.open {
+                        ui::colab_panel::show(ui, state);
+                    } else {
+                        ui::file_panel::show(ui, state);
+                    }
+                });
         }
         View::Settings => {
             egui::CentralPanel::default()

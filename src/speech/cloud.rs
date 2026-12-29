@@ -12,6 +12,7 @@
 //! 모델명·주소·구간 길이는 [`CloudSettings`] 로 관리한다 (코드에 흩어 두지 않는다).
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -29,6 +30,8 @@ use crate::media::{FfmpegTools, MediaError, audio};
 const OPENAI_MAX_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
 /// Gemini 인라인 요청 제한 20 MB (base64 로 4/3 배 커짐 + JSON) → 원본 기준 14 MB.
 const GEMINI_MAX_AUDIO_BYTES: usize = 14 * 1024 * 1024;
+/// 이보다 작은 MP3 에는 소리가 없다 (48 kbps 에서 약 0.1초)
+const MIN_CHUNK_BYTES: usize = 600;
 const MAX_ATTEMPTS: u32 = 4;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -66,6 +69,9 @@ pub enum CloudError {
 
     #[error("오디오 준비 실패: {0}")]
     Media(String),
+
+    #[error("{0} 은(는) API 로 처리할 수 없습니다")]
+    NoApi(&'static str),
 
     #[error("작업이 취소되었습니다")]
     Cancelled,
@@ -107,6 +113,9 @@ pub struct CloudClient {
 
 impl CloudClient {
     pub fn new(provider: CloudProvider, base_url: &str) -> Result<Self, CloudError> {
+        if !provider.uses_api_key() {
+            return Err(CloudError::NoApi(provider.label()));
+        }
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             // 긴 구간은 서버 처리 시간이 길 수 있어 응답 대기를 넉넉히 둔다.
@@ -122,6 +131,7 @@ impl CloudClient {
             CloudProvider::OpenAi => req.bearer_auth(key.expose()),
             // URL 쿼리(?key=) 대신 헤더로 보내 키가 URL·오류 메시지에 남지 않게 한다.
             CloudProvider::Gemini => req.header("x-goog-api-key", key.expose()),
+            CloudProvider::Colab => req,
         }
     }
 
@@ -160,19 +170,25 @@ impl CloudClient {
         let total = ranges.len() as f32;
         let limit = match self.provider {
             CloudProvider::OpenAi => OPENAI_MAX_UPLOAD_BYTES,
-            CloudProvider::Gemini => GEMINI_MAX_AUDIO_BYTES,
+            CloudProvider::Gemini | CloudProvider::Colab => GEMINI_MAX_AUDIO_BYTES,
         };
         let mut segments = Vec::with_capacity(ranges.len());
 
         for (index, (start, length)) in ranges.iter().enumerate() {
             check_cancel(cancel)?;
-            let audio = audio::encode_segment_mp3(tools, input, *start, *length, cancel)?;
+            // 파일에 적힌 길이가 실제 음성과 다를 수 있다: 마지막 구간은 끝까지, 음성이 먼저 끝났으면 거기서 마친다
+            let last = index + 1 == ranges.len();
+            let audio = match audio::encode_segment_mp3(tools, input, *start, length.filter(|_| !last), cancel) {
+                Err(MediaError::EmptyAudio) if index > 0 => break,
+                Ok(a) if index > 0 && a.len() < MIN_CHUNK_BYTES => break,
+                other => other?,
+            };
             if audio.len() > limit {
                 return Err(CloudError::ChunkTooLarge(audio.len() / (1024 * 1024)));
             }
             on_progress((index as f32 + 0.2) / total);
 
-            let text = self.upload_with_retry(&audio, key, provider_settings, language, cancel)?;
+            let text = self.upload_with_retry(&Arc::new(audio), key, provider_settings, language, cancel)?;
             let end = length.map_or(duration.unwrap_or(*start), |l| *start + l);
             segments.push(Segment { start: *start, end, text });
             tracing::info!(
@@ -188,7 +204,7 @@ impl CloudClient {
 
     fn upload_with_retry(
         &self,
-        audio: &[u8],
+        audio: &Arc<Vec<u8>>,
         key: &ApiKey,
         settings: &ProviderSettings,
         language: Language,
@@ -198,10 +214,7 @@ impl CloudClient {
         loop {
             attempt += 1;
             check_cancel(cancel)?;
-            let result = match self.provider {
-                CloudProvider::OpenAi => self.openai_once(audio, key, settings, language),
-                CloudProvider::Gemini => self.gemini_once(audio, key, settings, language),
-            };
+            let result = self.request_once(audio, key, settings, language, cancel)?;
             match result {
                 Ok(text) => return Ok(text),
                 Err(Attempt { error, retry_after }) if error.is_retryable() && attempt < MAX_ATTEMPTS => {
@@ -211,6 +224,39 @@ impl CloudClient {
                     sleep_cancellable(wait, cancel)?;
                 }
                 Err(Attempt { error, .. }) => return Err(error),
+            }
+        }
+    }
+
+    /// 요청 하나를 별도 스레드에서 보내고 기다린다. 취소하면 응답을 기다리지 않고 바로 돌아온다.
+    fn request_once(
+        &self,
+        audio: &Arc<Vec<u8>>,
+        key: &ApiKey,
+        settings: &ProviderSettings,
+        language: Language,
+        cancel: &AtomicBool,
+    ) -> Result<Result<String, Attempt>, CloudError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (client, audio, key, settings) = (self.clone(), Arc::clone(audio), key.clone(), settings.clone());
+        std::thread::Builder::new()
+            .name("cloud-request".to_owned())
+            .spawn(move || {
+                let _ = tx.send(match client.provider {
+                    CloudProvider::OpenAi => client.openai_once(&audio, &key, &settings, language),
+                    CloudProvider::Gemini => client.gemini_once(&audio, &key, &settings, language),
+                    CloudProvider::Colab => Err(CloudError::NoApi(client.provider.label()).into()),
+                });
+            })
+            .map_err(|e| CloudError::Network(e.to_string()))?;
+        loop {
+            check_cancel(cancel)?;
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return Ok(result),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CloudError::InvalidResponse("요청 처리 중 오류".to_owned()));
+                }
             }
         }
     }
@@ -287,6 +333,7 @@ impl CloudClient {
         let error = match self.provider {
             CloudProvider::OpenAi => classify_openai(status, body),
             CloudProvider::Gemini => classify_gemini(status, body),
+            CloudProvider::Colab => CloudError::NoApi(self.provider.label()),
         };
         Attempt { error, retry_after }
     }
@@ -307,6 +354,9 @@ fn gemini_prompt(language: Language) -> String {
     )
 }
 
+/// 응답이 중간에 끊긴 자리에 남기는 표시 (빠진 줄 모르고 쓰지 않도록)
+const TRUNCATED: &str = "[응답이 잘려 이후 내용이 빠졌습니다]";
+
 fn parse_gemini_response(body: &str) -> Result<String, CloudError> {
     let v: Value = serde_json::from_str(body).map_err(|e| CloudError::InvalidResponse(e.to_string()))?;
     if let Some(reason) = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
@@ -325,18 +375,18 @@ fn parse_gemini_response(body: &str) -> Result<String, CloudError> {
         "STOP" | "FINISH_REASON_UNSPECIFIED" => Ok(text),
         "MAX_TOKENS" => {
             tracing::warn!("Gemini 응답이 최대 토큰에서 잘렸습니다. 구간 길이를 줄이는 것을 권장합니다.");
-            Ok(text)
+            Ok(format!("{text}\n{TRUNCATED}"))
         }
         other if text.trim().is_empty() => Err(CloudError::Blocked(other.to_owned())),
         other => {
             tracing::warn!(finish_reason = other, "Gemini 응답이 정상 종료되지 않았습니다");
-            Ok(text)
+            Ok(format!("{text}\n{TRUNCATED}"))
         }
     }
 }
 
 /// 길이를 모르면 파일 전체를 한 번에 올린다 (크기 초과 시 ChunkTooLarge).
-fn chunk_ranges(duration: Option<Duration>, chunk: Duration) -> Vec<(Duration, Option<Duration>)> {
+pub(crate) fn chunk_ranges(duration: Option<Duration>, chunk: Duration) -> Vec<(Duration, Option<Duration>)> {
     let Some(total) = duration else { return vec![(Duration::ZERO, None)] };
     let mut ranges = Vec::new();
     let mut start = Duration::ZERO;

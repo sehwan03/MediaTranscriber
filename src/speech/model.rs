@@ -245,6 +245,20 @@ pub fn verify(
     if to_hex(&hasher.finalize()) == spec.sha256 { Ok(()) } else { Err(ModelError::HashMismatch) }
 }
 
+/// 앱이 받는 도중 꺼져 남은 `.part` 를 지운다. 다른 창이 받고 있을 수 있어 최근에 쓰인 파일은 둔다.
+pub fn cleanup_parts(dir: &Path, idle: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "part"))
+        .filter(|e| {
+            let written = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            written.is_some_and(|t| t >= idle)
+        })
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
 pub fn delete(models_dir: &Path, model: WhisperModel) -> Result<(), ModelError> {
     let path = model_path(models_dir, model);
     match std::fs::remove_file(&path) {
@@ -300,6 +314,11 @@ mod tests {
         ));
         delete(&dir, WhisperModel::Tiny).expect("delete");
         assert_eq!(quick_check(&dir, WhisperModel::Tiny), ModelFileState::Missing);
+        let part = dir.join("ggml-tiny.bin.part");
+        std::fs::write(&part, b"x").expect("write");
+        assert_eq!(cleanup_parts(&dir, Duration::from_secs(120)), 0, "받는 중일 수 있는 파일은 둔다");
+        assert_eq!(cleanup_parts(&dir, Duration::ZERO), 1);
+        assert!(!part.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

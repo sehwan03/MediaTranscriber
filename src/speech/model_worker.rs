@@ -6,13 +6,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use super::model;
+use super::model::{self, ModelError};
 use crate::config::WhisperModel;
 
 pub enum ModelEvent {
     Progress { model: WhisperModel, done: u64, total: u64 },
-    DownloadFinished { model: WhisperModel, result: Result<(), String> },
-    VerifyFinished { model: WhisperModel, result: Result<(), String> },
+    DownloadFinished { model: WhisperModel, result: Result<(), ModelError> },
+    VerifyFinished { model: WhisperModel, result: Result<(), ModelError> },
 }
 
 pub struct ModelWorker {
@@ -35,14 +35,14 @@ impl ModelWorker {
     pub fn start_download(&self, models_dir: PathBuf, model: WhisperModel) -> Arc<AtomicBool> {
         self.spawn(model, move |cancel, progress| {
             let result = model::download(&models_dir, model, cancel, progress).map(|_| ());
-            ModelEvent::DownloadFinished { model, result: result.map_err(|e| e.to_string()) }
+            ModelEvent::DownloadFinished { model, result }
         })
     }
 
     pub fn start_verify(&self, models_dir: PathBuf, model: WhisperModel) -> Arc<AtomicBool> {
         self.spawn(model, move |cancel, progress| {
             let result = model::verify(&models_dir, model, cancel, progress);
-            ModelEvent::VerifyFinished { model, result: result.map_err(|e| e.to_string()) }
+            ModelEvent::VerifyFinished { model, result }
         })
     }
 
@@ -72,7 +72,7 @@ impl ModelWorker {
             tracing::error!(error = %err, "모델 작업 스레드 생성 실패");
             let _ = self.tx.send(ModelEvent::DownloadFinished {
                 model,
-                result: Err(format!("작업 스레드 생성 실패: {err}")),
+                result: Err(ModelError::Io { path: "작업 스레드".into(), source: err }),
             });
         }
         cancel

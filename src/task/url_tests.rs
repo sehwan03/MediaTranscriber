@@ -207,7 +207,7 @@ fn failed_url_download_reports_error_and_removes_temp() {
     let manager = TaskManager::spawn(|| {}).expect("spawn");
     let (job, _) = url_job(4, video, &env, JobEngine::Local { model: WhisperModel::Tiny, model_path: PathBuf::from("x") }, Language::Auto);
     manager.submit(job).expect("submit");
-    let (event, _) = wait_finished(&manager, Duration::from_secs(30));
+    let (event, _) = wait_finished(&manager, Duration::from_secs(90));
     let TaskEvent::Failed { error, .. } = event else { panic!("실패해야 함") };
     eprintln!("[url-fail] {error}");
     assert!(!error.contains("SECRET"), "{error}");

@@ -64,6 +64,8 @@ fn credential_target(provider: CloudProvider) -> &'static str {
     match provider {
         CloudProvider::OpenAi => "MediaTranscriber/OpenAI API Key",
         CloudProvider::Gemini => "MediaTranscriber/Gemini API Key",
+        // API Key 를 쓰지 않아 저장되는 일이 없다
+        CloudProvider::Colab => "MediaTranscriber/Colab",
     }
 }
 

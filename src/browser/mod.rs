@@ -6,8 +6,14 @@
 
 pub mod capture;
 #[cfg(windows)]
+mod file_chooser;
+#[cfg(windows)]
+pub mod profile;
+#[cfg(windows)]
 mod view;
 
+#[cfg(windows)]
+pub use file_chooser::NotebookState;
 #[cfg(windows)]
 pub use view::{BrowserView, runtime_version};
 

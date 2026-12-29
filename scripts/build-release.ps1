@@ -25,8 +25,18 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "테스트 실패" }
 }
 
-cargo build --release
+# 실행 파일에 빌드한 PC 의 사용자 폴더 경로(C:\Users\<이름>\…)가 남지 않게 한다.
+# 이 값은 .cargo\config.toml 의 rustflags 를 대신하므로 crt-static 을 함께 적는다. CL 은 C/C++ 컴파일러가 읽는다.
+$env:CARGO_ENCODED_RUSTFLAGS = @("-C", "target-feature=+crt-static", "--remap-path-prefix=$env:USERPROFILE=~") -join [char]0x1f
+$env:CL = "/d1trimfile:$env:USERPROFILE\"
+try { cargo build --release } finally { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:CL }
 if ($LASTEXITCODE -ne 0) { throw "release 빌드 실패" }
+
+$exe = Join-Path $root "target\release\MediaTranscriber.exe"
+$text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+foreach ($word in @("Users\$env:USERNAME", "Users/$env:USERNAME", $env:USERNAME)) {
+    if ($text.IndexOf($word, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "실행 파일에 사용자 이름이 들어 있습니다" }
+}
 
 $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

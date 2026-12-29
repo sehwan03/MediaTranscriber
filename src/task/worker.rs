@@ -66,7 +66,8 @@ impl WorkerState {
 
 pub(super) fn run(rx: Receiver<LocalRequest>, tx: Sender<TaskEvent>, notify: Notify) {
     let mut state = WorkerState { whisper: None, ffmpeg: None };
-    for request in rx {
+    let mut next = rx.recv().ok();
+    while let Some(request) = next {
         let event = match request {
             LocalRequest::Transcribe(job) => {
                 let started = Instant::now();
@@ -86,10 +87,17 @@ pub(super) fn run(rx: Receiver<LocalRequest>, tx: Sender<TaskEvent>, notify: Not
                 TaskEvent::BenchmarkDone { model, result }
             }
         };
+        // 이어서 할 작업이 없으면 모델을 메모리에서 내린다. 그대로 두면 쓰지 않는 동안 최대 2GB 를 차지하고,
+        // Auto 가 여유 메모리를 적게 보아 다음 변환에서 더 작은 모델을 고른다.
+        let queued = rx.try_recv().ok();
+        if queued.is_none() {
+            state.whisper = None;
+        }
         if tx.send(event).is_err() {
             break; // GUI 종료
         }
         notify();
+        next = queued.or_else(|| rx.recv().ok());
     }
     tracing::debug!("Local 작업 스레드 종료");
 }
@@ -132,7 +140,7 @@ fn process(
     check_cancel(&job.cancel)?;
 
     send(Stage::Saving, TRANSCRIBE_END);
-    Ok(txt::save_txt_named(&job.output_dir, &input.output_stem, &transcript)?)
+    Ok(txt::save_result(&job.output_dir, &input.output_stem, &transcript)?)
 }
 
 /// 파일 하나를 인식한다. `threshold` 보다 길면 `chunk` 길이로 나눠 처리한다.
@@ -148,15 +156,7 @@ fn transcribe_file(
     send: &Progress,
 ) -> Result<Transcript, JobError> {
     let ranges: Vec<(Duration, Option<Duration>)> = match duration {
-        Some(total) if total > threshold => {
-            let mut v = Vec::new();
-            let mut start = Duration::ZERO;
-            while start < total {
-                v.push((start, Some(chunk.min(total - start))));
-                start += chunk;
-            }
-            v
-        }
+        Some(total) if total > threshold => crate::speech::cloud::chunk_ranges(Some(total), chunk),
         // 짧거나 길이를 모르면 한 번에 처리
         _ => vec![(Duration::ZERO, None)],
     };
@@ -172,7 +172,18 @@ fn transcribe_file(
         // 오디오 추출 (구간 또는 전체)
         send(Stage::Decoding, base);
         let pcm = match len {
-            Some(len) => audio::decode_range_pcm(tools, input, *start, *len, &job.cancel)?,
+            Some(len) => {
+                // 파일에 적힌 길이가 실제 음성과 다를 수 있다. 마지막 구간은 끝까지 읽고,
+                // 음성이 먼저 끝났으면 지금까지의 결과로 마친다.
+                let last = i + 1 == ranges.len();
+                match audio::decode_range_pcm(tools, input, *start, (!last).then_some(*len), &job.cancel) {
+                    Err(crate::media::MediaError::EmptyAudio) if i > 0 => {
+                        tracing::warn!(id = job.id, chunk = i + 1, "적힌 길이보다 음성이 먼저 끝남");
+                        break;
+                    }
+                    other => other?,
+                }
+            }
             None => {
                 let mut last = -1.0f32;
                 audio::decode_to_whisper_pcm(tools, input, duration, &job.cancel, |p| {
@@ -240,7 +251,7 @@ fn benchmark(state: &mut WorkerState, job: &BenchmarkJob) -> Result<BenchmarkRes
     // 실제 음성 샘플을 우선 사용하고, 실패하면 합성 신호로 측정한다.
     let real = match &job.sample {
         Some(path) => match state.tools(&job.ffmpeg_dir) {
-            Ok(tools) => match audio::decode_range_pcm(&tools, path, Duration::ZERO, limit, &never) {
+            Ok(tools) => match audio::decode_range_pcm(&tools, path, Duration::ZERO, Some(limit), &never) {
                 Ok(pcm) if pcm.len() >= WHISPER_SAMPLE_RATE as usize * 5 => Some(pcm),
                 Ok(_) => None, // 5초 미만은 측정에 부적합
                 Err(err) => {
@@ -259,8 +270,10 @@ fn benchmark(state: &mut WorkerState, job: &BenchmarkJob) -> Result<BenchmarkRes
 
     let whisper = state.whisper(job.model, &job.model_path)?;
     let threads = default_thread_count();
+    // 자동 감지는 짧은 샘플에서 인코딩을 한 번 더 해 실제보다 느리게 나온다
+    let language = if job.language == Language::Auto { Language::Korean } else { job.language };
     let started = Instant::now();
-    whisper.transcribe(&pcm, Language::Auto, threads, Arc::new(AtomicBool::new(false)), None, |_| {})?;
+    whisper.transcribe(&pcm, language, threads, Arc::new(AtomicBool::new(false)), None, |_| {})?;
     let elapsed = started.elapsed().as_secs_f32().max(0.001);
     let audio_secs = pcm.len() as f32 / WHISPER_SAMPLE_RATE as f32;
 
@@ -400,6 +413,13 @@ mod tests {
         eprintln!("[chunked] {text}");
         assert!(text.contains("apple"), "{text}");
         assert!(text.contains("grape"), "{text}");
+        // 적힌 길이가 실제보다 길거나 짧아도 결과를 잃지 않는다
+        let quiet: Progress = Arc::new(|_, _| {});
+        for claimed in [total + Duration::from_secs(9), total / 2] {
+            let t = transcribe_file(&whisper, &tools, &job, &wav, Some(claimed), Duration::from_secs(1), Duration::from_secs(4), &quiet)
+                .expect("wrong duration");
+            assert!(t.plain_text().to_lowercase().contains("grape"), "{claimed:?}");
+        }
         // 뒤 구간의 타임스탬프는 구간 시작 위치 이후여야 한다
         assert!(t.segments.last().is_some_and(|s| s.start >= Duration::from_secs(4)));
         let p = progress.lock().map(|v| v.clone()).unwrap_or_default();

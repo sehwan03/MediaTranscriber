@@ -125,15 +125,24 @@ pub enum CloudProvider {
     #[default]
     OpenAi,
     Gemini,
+    /// 사용자의 Google Colab GPU. API Key 없이 앱 안 브라우저에서 노트북을 실행한다.
+    Colab,
 }
 
 impl CloudProvider {
-    pub const ALL: [Self; 2] = [Self::OpenAi, Self::Gemini];
+    /// 화면 표시 순서
+    pub const ALL: [Self; 3] = [Self::Colab, Self::OpenAi, Self::Gemini];
+
+    /// API Key 로 접속하는 공급자인지
+    pub fn uses_api_key(self) -> bool {
+        self != Self::Colab
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
             Self::Gemini => "Google Gemini",
+            Self::Colab => "Google Colab",
         }
     }
 
@@ -141,6 +150,7 @@ impl CloudProvider {
         match self {
             Self::OpenAi => 0,
             Self::Gemini => 1,
+            Self::Colab => 2,
         }
     }
 
@@ -149,6 +159,7 @@ impl CloudProvider {
         match self {
             Self::OpenAi => "sk-...",
             Self::Gemini => "AIza...",
+            Self::Colab => "",
         }
     }
 }
@@ -161,6 +172,8 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-transcribe";
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+/// 노트북(colab/MediaTranscriber.ipynb)이 쓰는 모델 (표시용)
+const COLAB_MODEL: &str = "large-v3-turbo";
 
 /// 공급자 하나의 접속 설정.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +194,7 @@ impl ProviderSettings {
         let (base_url, model) = match provider {
             CloudProvider::OpenAi => (DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL),
             CloudProvider::Gemini => (DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL),
+            CloudProvider::Colab => ("", COLAB_MODEL),
         };
         Self { base_url: base_url.to_owned(), model: model.to_owned() }
     }
@@ -199,6 +213,9 @@ pub struct CloudSettings {
     pub openai: ProviderSettings,
     #[serde(default = "default_gemini")]
     pub gemini: ProviderSettings,
+    /// 바꿀 수 있는 값이 없어 저장하지 않는다
+    #[serde(skip)]
+    pub colab: ProviderSettings,
     pub max_concurrent_requests: u32,
     /// 업로드 구간 길이(초). 16 kHz mono 48 kbps MP3 기준 600초 ≈ 3.6 MB
     /// (OpenAI 파일당 25 MB, Gemini 요청당 20 MB 제한).
@@ -211,6 +228,7 @@ impl Default for CloudSettings {
             provider: CloudProvider::OpenAi,
             openai: ProviderSettings::defaults(CloudProvider::OpenAi),
             gemini: ProviderSettings::defaults(CloudProvider::Gemini),
+            colab: ProviderSettings::defaults(CloudProvider::Colab),
             max_concurrent_requests: 2,
             chunk_seconds: 600,
         }
@@ -222,6 +240,7 @@ impl CloudSettings {
         match provider {
             CloudProvider::OpenAi => &self.openai,
             CloudProvider::Gemini => &self.gemini,
+            CloudProvider::Colab => &self.colab,
         }
     }
 
@@ -229,6 +248,7 @@ impl CloudSettings {
         match provider {
             CloudProvider::OpenAi => &mut self.openai,
             CloudProvider::Gemini => &mut self.gemini,
+            CloudProvider::Colab => &mut self.colab,
         }
     }
 
@@ -303,9 +323,36 @@ impl Settings {
         };
         // 메모장/PowerShell 5.1 등은 UTF-8 BOM 을 붙여 저장하므로 허용한다.
         let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-        serde_json::from_slice(json)
-            .map(Some)
-            .map_err(|source| AppError::ConfigParse { path: path.to_path_buf(), source })
+        match serde_json::from_slice(json) {
+            Ok(s) => Ok(Some(s)),
+            Err(source) => {
+                // 다음 저장 때 덮어쓰기 전에 원본을 남기고, 읽을 수 있는 항목은 살린다
+                let backup = path.with_extension("json.bak");
+                if let Err(e) = std::fs::copy(path, &backup) {
+                    tracing::warn!(error = %e, "설정 원본 보관 실패");
+                }
+                match Self::salvage(json) {
+                    Some(s) => {
+                        tracing::warn!(error = %source, backup = %backup.display(), "설정 일부를 읽지 못해 기본값으로 바꿈");
+                        Ok(Some(s))
+                    }
+                    None => Err(AppError::ConfigParse { path: path.to_path_buf(), source }),
+                }
+            }
+        }
+    }
+
+    /// 항목 하나가 잘못돼도 나머지는 그대로 쓴다 (새 버전의 모델 이름, 손으로 고친 값 등).
+    fn salvage(json: &[u8]) -> Option<Self> {
+        let serde_json::Value::Object(saved) = serde_json::from_slice(json).ok()? else { return None };
+        let mut good = serde_json::Map::new();
+        for (key, value) in saved {
+            good.insert(key.clone(), value);
+            if serde_json::from_value::<Self>(good.clone().into()).is_err() {
+                good.remove(&key);
+            }
+        }
+        serde_json::from_value(good.into()).ok()
     }
 
     /// 임시 파일에 쓴 뒤 교체하여, 저장 중 종료되어도 설정 파일이 깨지지 않도록 한다.
@@ -356,6 +403,24 @@ mod tests {
     }
 
     #[test]
+    fn one_bad_value_keeps_the_rest_and_the_original() {
+        let dir = temp_dir("salvage");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("settings.json");
+        let text = r#"{"whisper_model":"FutureModel","engine_mode":"Local","output_dir":"D:\\결과","check_updates":false}"#;
+        std::fs::write(&path, text).expect("write");
+        let s = Settings::load(&path).expect("load").expect("exists");
+        assert_eq!(s.whisper_model, WhisperModel::Base);
+        assert_eq!(s.engine_mode, EngineMode::Local);
+        assert_eq!(s.output_dir.as_deref(), Some(Path::new(r"D:\결과")));
+        assert!(!s.check_updates);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bak")).expect("bak"), text);
+        std::fs::write(&path, "{ broken").expect("write");
+        assert!(Settings::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_file_gives_none_and_partial_json_uses_defaults() {
         let dir = temp_dir("partial");
         assert!(Settings::load(&dir.join("nope.json")).expect("ok").is_none());
@@ -389,6 +454,19 @@ mod tests {
             assert_eq!(back.whisper_model, model);
         }
         assert_eq!(serde_json::to_string(&WhisperModel::LargeV3TurboQ5).expect("ser"), r#""LargeV3TurboQ5""#);
+    }
+
+    #[test]
+    fn cloud_providers_roundtrip_and_old_files_load() {
+        for provider in CloudProvider::ALL {
+            let mut s = Settings::default();
+            s.cloud.provider = provider;
+            let back: Settings = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
+            assert_eq!(back, s);
+        }
+        let old: Settings = serde_json::from_str(r#"{"cloud":{"provider":"Gemini"}}"#).expect("parse");
+        assert_eq!(old.cloud.provider, CloudProvider::Gemini);
+        assert_eq!(old.cloud, CloudSettings { provider: CloudProvider::Gemini, ..CloudSettings::default() });
     }
 
     #[test]

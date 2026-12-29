@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppPaths, CloudProvider, EngineMode, Settings, WhisperModel};
 use crate::media::MediaInfo;
-use crate::speech::model::{self, ModelFileState};
+use crate::speech::model::{self, ModelError, ModelFileState};
 use crate::speech::model_worker::ModelEvent;
 use crate::config::secret::{self, ApiKey};
 use crate::engine_selector::{Choice, Recommendation, SelectorInput, recommend};
 use crate::system::SystemProfile;
+use crate::task::colab::ColabLink;
 use crate::task::{JobEngine, Stage, TaskEvent, TranscribeJob, UrlJob};
 use crate::url::UrlVideo;
 use crate::utils::rate::{ProgressEta, RateEstimator, format_remaining};
@@ -151,6 +152,26 @@ pub enum BrowserCommand {
     Close,
 }
 
+/// Colab 변환 화면 상태. WebView 는 앱이 갖는다.
+#[derive(Default)]
+pub struct ColabUi {
+    pub link: Arc<ColabLink>,
+    pub open: bool,
+    /// WebView 가 만들어져 있음. 앱이 매 프레임 갱신한다.
+    pub alive: bool,
+    pub rect: Option<egui::Rect>,
+    pub commands: Vec<BrowserCommand>,
+    pub error: Option<String>,
+    /// 노트북 진행 안내와, 사용자가 볼 필요가 있는지
+    pub note: Option<(&'static str, bool)>,
+    pub maximized: bool,
+    /// 화면을 자동으로 연 작업 (작업마다 한 번만 연다)
+    pub shown: Option<String>,
+    /// 저장된 Google 로그인 삭제 요청 / 진행 중
+    pub forget_requested: bool,
+    pub forgetting: bool,
+}
+
 impl BrowserUi {
     pub fn captured(&self) -> std::sync::MutexGuard<'_, crate::browser::capture::CaptureState> {
         self.captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -231,7 +252,7 @@ pub struct AppState {
     pub model_requests: Vec<(WhisperModel, ModelOpKind)>,
 
     /// 공급자별 API Key (메모리에만 보관, settings.json 에는 저장하지 않는다).
-    pub keys: [KeySlot; 2],
+    pub keys: [KeySlot; CloudProvider::ALL.len()],
     /// 설정 화면 입력란 버퍼. 적용 즉시 비우고 0 으로 덮어쓴다.
     pub api_key_input: String,
     pub remember_api_key: bool,
@@ -241,6 +262,8 @@ pub struct AppState {
     pub consent_pending: Option<(usize, Duration)>,
     /// 사용자가 동의 화면에서 "전송" 을 눌렀다.
     pub consent_given: bool,
+    /// 동의 창에 보여 준 공급자와 파일. 달라졌으면 다시 묻는다.
+    pub consent_target: Option<(CloudProvider, Vec<u64>)>,
     /// 동의 화면의 확인 체크박스 (열릴 때마다 해제 상태로 시작).
     pub consent_checked: bool,
 
@@ -256,6 +279,7 @@ pub struct AppState {
     /// 파일 / URL 입력 방식
     pub input_mode: InputMode,
     pub url_ui: UrlUi,
+    pub colab: ColabUi,
     /// 영상 받기 목록과, 아직 작업 스레드로 보내지 않은 요청
     pub downloads: Vec<DownloadItem>,
     pub download_requests: Vec<DownloadRequest>,
@@ -392,12 +416,13 @@ impl AppState {
             delete_confirm: None,
             start_requested: false,
             model_requests: Vec::new(),
-            keys: [KeySlot::default(), KeySlot::default()],
+            keys: Default::default(),
             api_key_input: String::new(),
             remember_api_key: false,
             key_check_requested: None,
             consent_pending: None,
             consent_given: false,
+            consent_target: None,
             consent_checked: false,
             results: Vec::new(),
             batch: None,
@@ -417,6 +442,7 @@ impl AppState {
                 ytdlp_install_requested: false,
                 browser: BrowserUi::default(),
             },
+            colab: ColabUi::default(),
             system: None,
             update: None,
             system_refresh_requested: false,
@@ -506,6 +532,9 @@ impl AppState {
                             format!("{} 모델 다운로드 및 무결성 검증 완료", model.label()),
                         );
                     }
+                    Err(ModelError::Cancelled) => {
+                        self.set_status(StatusLevel::Info, format!("{} 모델 다운로드를 취소했습니다.", model.label()));
+                    }
                     Err(msg) => self.set_status(
                         StatusLevel::Error,
                         format!("{} 모델 다운로드 실패: {msg}", model.label()),
@@ -519,7 +548,13 @@ impl AppState {
                         self.verified_models.push(model);
                         self.set_status(StatusLevel::Info, format!("{} 모델 무결성 확인 (SHA-256 일치)", model.label()));
                     }
+                    Err(ModelError::Cancelled) => {
+                        self.set_status(StatusLevel::Info, format!("{} 모델 검증을 취소했습니다.", model.label()));
+                    }
                     Err(msg) => {
+                        if matches!(msg, ModelError::HashMismatch | ModelError::SizeMismatch { .. }) {
+                            self.model_files[model.index()] = ModelFileState::Corrupted;
+                        }
                         self.verified_models.retain(|m| *m != model);
                         self.set_status(StatusLevel::Error, format!("{} 모델 검증 실패: {msg}", model.label()));
                     }
@@ -558,8 +593,9 @@ impl AppState {
             model_size: &|m| model::spec(m).size_bytes,
             total_audio,
             longest_audio,
-            cloud_ready: self.key_slot(provider).key.is_some(),
+            cloud_ready: provider.uses_api_key() && self.key_slot(provider).key.is_some(),
             cloud_name: provider.label(),
+            cloud_manual: !provider.uses_api_key(),
         }))
     }
 
@@ -639,7 +675,7 @@ impl AppState {
         }
         if self.uses_cloud() {
             let provider = self.settings.cloud.provider;
-            if self.key_slot(provider).key.is_none() {
+            if provider.uses_api_key() && self.key_slot(provider).key.is_none() {
                 return Some(format!("Cloud 모드에는 {} API Key 가 필요합니다. 설정에서 입력하세요.", provider.label()));
             }
             if self.settings.cloud.active().model.trim().is_empty() {
@@ -660,6 +696,12 @@ impl AppState {
     fn is_startable(file: &InputFile) -> bool {
         matches!(file.probe, ProbeState::Ready(_))
             && matches!(file.job, JobState::Idle | JobState::Cancelled | JobState::Failed(_))
+    }
+
+    /// 지금 시작하면 전송될 공급자와 파일
+    pub fn cloud_target(&self) -> (CloudProvider, Vec<u64>) {
+        let ids = self.files.iter().filter(|f| Self::is_startable(f)).map(|f| f.id).collect();
+        (self.settings.cloud.provider, ids)
     }
 
     /// Cloud 전송 동의 화면에 보여줄 정보: (파일 수, 총 길이)
@@ -696,7 +738,9 @@ impl AppState {
         let mut jobs = Vec::new();
         for file in self.files.iter_mut().filter(|f| Self::is_startable(f)) {
             let ProbeState::Ready(info) = &file.probe else { continue };
-            let engine = if use_cloud {
+            let engine = if use_cloud && cloud_settings.provider == CloudProvider::Colab {
+                JobEngine::Colab { link: Arc::clone(&self.colab.link), temp_dir: temp_dir.clone() }
+            } else if use_cloud {
                 let Some(api_key) = api_key.clone() else { continue };
                 JobEngine::Cloud { settings: cloud_settings.clone(), api_key }
             } else {
@@ -821,7 +865,10 @@ impl AppState {
                         _ => ProgressEta::default(),
                     };
                     // 영상 받기·모델 로드 시간은 인식 속도와 무관하므로, 그 뒤부터 측정한다.
-                    if eta.is_started() || !matches!(stage, Stage::Downloading | Stage::LoadingModel) {
+                    // Colab 은 진행률을 알 수 없다.
+                    if stage != Stage::Colab
+                        && (eta.is_started() || !matches!(stage, Stage::Downloading | Stage::LoadingModel))
+                    {
                         eta.observe(Instant::now(), progress);
                     }
                     file.job = JobState::Running { cancel, stage, progress, eta };
@@ -1014,7 +1061,6 @@ impl AppState {
         (added, skipped)
     }
 
-    /// URL 화면에서 선택한 영상을 변환 목록에 넣고 선택을 해제한다. 넣은 개수를 돌려준다.
     /// URL 화면에서 선택한 영상을 받기 목록에 넣고 선택을 해제한다. 넣은 개수를 돌려준다.
     pub fn queue_selected_downloads(&mut self) -> usize {
         let selected: Vec<UrlVideo> = match &mut self.url_ui.discovery {
@@ -1054,6 +1100,7 @@ impl AppState {
         }
     }
 
+    /// URL 화면에서 선택한 영상을 변환 목록에 넣고 선택을 해제한다. 넣은 개수를 돌려준다.
     pub fn queue_selected_urls(&mut self) -> usize {
         let selected: Vec<UrlVideo> = match &mut self.url_ui.discovery {
             Discovery::Done { videos } => videos
@@ -1150,7 +1197,10 @@ mod tests {
             models_dir: dir.join("models"),
             ffmpeg_dir: dir.join("ffmpeg"),
             ytdlp_dir: dir.join("yt-dlp"),
+            browser_dir: dir.join("browser"),
+            colab_dir: dir.join("colab"),
             temp_dir: dir.join("tmp"),
+            rescue_dir: dir.join("rescue"),
             default_output_dir: dir.join("out"),
         };
         let mut state = AppState::new(paths, Settings::default());
@@ -1188,7 +1238,10 @@ mod tests {
             models_dir: dir.join("models"),
             ffmpeg_dir: dir.join("ffmpeg"),
             ytdlp_dir: dir.join("yt-dlp"),
+            browser_dir: dir.join("browser"),
+            colab_dir: dir.join("colab"),
             temp_dir: dir.join("tmp"),
+            rescue_dir: dir.join("rescue"),
             default_output_dir: dir.join("out"),
         };
         (AppState::new(paths, Settings::default()), dir)
@@ -1201,6 +1254,28 @@ mod tests {
             has_video: false,
             audio: crate::media::AudioStreamInfo { codec: "mp3".to_owned(), sample_rate: Some(16000), channels: Some(1) },
         }
+    }
+
+    #[test]
+    fn colab_needs_no_key_and_auto_never_picks_it() {
+        let (mut state, dir) = test_state("colab");
+        std::fs::write(dir.join("a.mp3"), b"x").expect("write");
+        state.add_paths([dir.join("a.mp3")]);
+        let id = state.files[0].id;
+        state.apply_probe_result(id, Ok(ready_info()));
+        state.ffmpeg = FfmpegStatus::Found { version: "test".to_owned() };
+        state.settings.cloud.provider = CloudProvider::Colab;
+
+        state.settings.engine_mode = EngineMode::Auto;
+        state.system = Some(crate::engine_selector::analyzer::tests::profile(16, 16));
+        assert!(!state.uses_cloud());
+
+        state.settings.engine_mode = EngineMode::Cloud;
+        assert_eq!(state.start_blocker(), None);
+        assert_eq!(state.engine_label(), "Google Colab · large-v3-turbo");
+        let jobs = state.build_jobs();
+        assert!(matches!(jobs[0].engine, JobEngine::Colab { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

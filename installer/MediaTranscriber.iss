@@ -5,7 +5,7 @@
 ;
 ; - 기본은 현재 사용자용 설치 (관리자 권한 불필요, %LOCALAPPDATA%\Programs\MediaTranscriber)
 ; - FFmpeg 와 Whisper 모델은 포함하지 않는다. 앱이 처음 실행될 때 필요 시 내려받는다.
-; - 제거 시 사용자 데이터(모델·FFmpeg·로그·설정·저장된 API Key)를 지울지 묻는다.
+; - 제거 시 사용자 데이터(모델·FFmpeg·로그·설정·Google 로그인·저장된 API Key)를 지울지 묻는다.
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.3.0"
@@ -60,14 +60,29 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
+[InstallDelete]
+; 0.4.0 까지 앱 안 브라우저가 실행 파일 옆에 만들던 폴더
+Type: filesandordirs; Name: "{app}\{#MyAppExeName}.WebView2"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\{#MyAppExeName}.WebView2"
+
 [Code]
 const
   DataQuestion =
     '사용자 데이터도 삭제할까요?' + #13#10#13#10 +
     '- 내려받은 Whisper 모델과 FFmpeg' + #13#10 +
-    '- 설정, 로그' + #13#10 +
+    '- 설정, 로그, Colab용 Google 로그인' + #13#10 +
     '- Windows 자격 증명 관리자에 저장한 API Key' + #13#10#13#10 +
     '변환 결과 TXT 파일은 삭제하지 않습니다.';
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  // 켜져 있으면 모델·로그인 파일이 잠겨 일부만 지워진다 (무인 제거는 묻지 않고 진행)
+  while Result and not UninstallSilent() and CheckForMutexes('MediaTranscriberRunning') do
+    Result := MsgBox('MediaTranscriber 를 닫은 뒤 「다시 시도」를 누르세요.', mbError, MB_RETRYCANCEL) = IDRETRY;
+end;
 
 procedure DeleteUserData();
 var

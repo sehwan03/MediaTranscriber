@@ -156,7 +156,7 @@ pub fn find_media_urls(html: &str, base: &Url) -> Vec<Url> {
             if lower[pos..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
                 continue;
             }
-            let start = text[..hit].rfind(is_boundary).map_or(0, |b| b + 1);
+            let start = text[..hit].char_indices().rev().find(|(_, c)| is_boundary(*c)).map_or(0, |(b, c)| b + c.len_utf8());
             let end = pos + text[pos..].find(is_boundary).unwrap_or(text.len() - pos);
             if let Some(u) = resolve(&text[start..end], base)
                 && !is_ignored_media(u.path())
@@ -267,6 +267,15 @@ mod tests {
                 "https://cdn2.example.com/lec03.mp4",
             ]
         );
+    }
+
+    #[test]
+    fn wide_spaces_before_a_file_name_do_not_panic() {
+        for space in ['\u{00a0}', '\u{3000}'] {
+            let found = find_media_urls(&format!("<p>강의{space}lec01.mp4{space}끝</p>"), &base());
+            assert_eq!(found.len(), 1);
+            assert!(found[0].path().ends_with("/lec01.mp4"));
+        }
     }
 
     #[test]

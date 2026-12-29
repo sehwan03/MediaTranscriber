@@ -63,7 +63,7 @@ pub fn resolve_input(input: &str) -> Option<AddressInput> {
     Some(AddressInput::Search(search_url(t)))
 }
 
-/// 스킴 없이 입력한 값이 주소처럼 보이는지: `lms.ajou.ac.kr/course`, `localhost:8080`, `127.0.0.1` 등.
+/// 스킴 없이 입력한 값이 주소처럼 보이는지: `lms.example.ac.kr/course`, `localhost:8080`, `127.0.0.1` 등.
 /// 공백이 있거나 점이 없는 단어(`파이썬`, `강의 녹화`)는 검색어로 본다.
 fn looks_like_address(t: &str) -> bool {
     if t.chars().any(char::is_whitespace) {
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn links_open_and_plain_text_searches_google() {
         let url = |s: &str| Some(AddressInput::Url(s.to_owned()));
-        assert_eq!(resolve_input("https://eclass2.ajou.ac.kr/ultra"), url("https://eclass2.ajou.ac.kr/ultra"));
+        assert_eq!(resolve_input("https://lms.example.ac.kr/ultra"), url("https://lms.example.ac.kr/ultra"));
         assert_eq!(resolve_input(" lms.example.ac.kr/course?id=1 "), url("https://lms.example.ac.kr/course?id=1"));
         assert_eq!(resolve_input("youtube.com"), url("https://youtube.com"));
         assert_eq!(resolve_input("localhost:8080/x"), url("https://localhost:8080/x"));

@@ -41,6 +41,7 @@ fn settings_card(ui: &mut egui::Ui, state: &mut AppState) {
         let hint = match state.settings.engine_mode {
             EngineMode::Auto => "PC 성능을 분석해 자동으로 고릅니다",
             EngineMode::Local => "내 PC에서 처리 · 인터넷 불필요",
+            EngineMode::Cloud if state.settings.cloud.provider == CloudProvider::Colab => "Google GPU로 처리 · Google 계정 필요",
             EngineMode::Cloud => "인터넷 서비스로 처리 · 본인 API Key 사용",
         };
         ui.label(RichText::new(hint).size(12.0).color(theme::TEXT_FAINT));
@@ -53,12 +54,18 @@ fn settings_card(ui: &mut egui::Ui, state: &mut AppState) {
             theme::segmented(
                 ui,
                 &mut state.settings.cloud.provider,
-                &[(CloudProvider::OpenAi, "OpenAI"), (CloudProvider::Gemini, "Gemini")],
+                &[(CloudProvider::Colab, "Colab"), (CloudProvider::OpenAi, "OpenAI"), (CloudProvider::Gemini, "Gemini")],
                 !locked,
             );
             ui.horizontal(|ui| {
                 ui.label(RichText::new(state.settings.cloud.active().model.clone()).size(12.5).color(theme::TEXT_DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !state.settings.cloud.provider.uses_api_key() {
+                        if state.colab.link.waiting().is_some() && !state.colab.open && ui.small_button("Colab 열기").clicked() {
+                            state.colab.open = true;
+                        }
+                        return;
+                    }
                     match &state.key_slot(state.settings.cloud.provider).key {
                         Some(_) => {
                             theme::pill(ui, "API Key 설정됨", Tone::Success);
@@ -225,14 +232,14 @@ fn auto_card(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 fn start_controls(ui: &mut egui::Ui, state: &mut AppState) {
-    // URL 화면에서 영상을 골랐으면: 고른 영상만 목록에 넣고 바로 시작 (고르기 전에는 누를 수 없음)
+    // URL 화면에서 영상을 골랐으면: 고른 영상을 목록에 넣고, 목록에서 기다리던 것과 함께 바로 시작 (고르기 전에는 누를 수 없음)
     let selected = state.url_ui.selected_count();
     if state.input_mode == crate::app::InputMode::Url && selected > 0 {
         let blocker = state.engine_blocker().or_else(|| {
             (!matches!(state.url_ui.ytdlp, crate::app::ToolStatus::Found { .. }))
                 .then(|| "URL 변환 구성 요소를 먼저 설치하세요.".to_owned())
         });
-        let start = theme::big_button(ui, &format!("선택한 영상 변환 · {selected}개"), 46.0, blocker.is_none(), true);
+        let start = theme::big_button(ui, &format!("변환 시작 · {}개", selected + state.startable_summary().0), 46.0, blocker.is_none(), true);
         if let Some(reason) = &blocker {
             ui.label(RichText::new(reason).size(12.0).color(theme::TEXT_FAINT));
         } else if start.clicked() {

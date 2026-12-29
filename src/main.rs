@@ -33,6 +33,9 @@ fn main() -> anyhow::Result<()> {
     // whisper.cpp / ggml 의 stderr 로그를 tracing 으로 돌린다.
     whisper_rs::install_logging_hooks();
 
+    #[cfg(windows)]
+    mark_running();
+
     let settings = Settings::load_or_default(&paths.settings_file);
 
     let options = eframe::NativeOptions {
@@ -56,6 +59,15 @@ fn main() -> anyhow::Result<()> {
     }
     tracing::info!("MediaTranscriber 종료");
     result.map_err(|e| anyhow::anyhow!("GUI 실행 실패: {e}"))
+}
+
+/// 제거 프로그램이 앱이 켜져 있는지 알 수 있게 이름 있는 뮤텍스를 만든다 (프로세스가 끝나면 사라진다).
+#[cfg(windows)]
+fn mark_running() {
+    use windows::Win32::System::Threading::CreateMutexW;
+    if let Err(e) = unsafe { CreateMutexW(None, false, windows::core::w!("MediaTranscriberRunning")) } {
+        tracing::debug!(error = %e, "실행 표시 실패");
+    }
 }
 
 /// 창 아이콘 (scripts/make-icon.ps1 이 만든 64x64 RGBA).

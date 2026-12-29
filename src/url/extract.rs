@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::safety::redact_url;
-use super::ytdlp::{UrlAuth, UrlError, UrlVideo, YtDlp, auth_kind, classify_error, kill, spawn_tail_reader};
+use super::ytdlp::{UrlAuth, UrlError, UrlVideo, YtDlp, auth_kind, classify_error, kill, spawn_tail_reader, use_temp};
 use crate::media::FfmpegTools;
 use crate::utils::tempfile::TempDir;
 
@@ -87,16 +87,19 @@ pub(super) enum PipeOutcome {
 
 /// yt-dlp 명령: 선택한 영상 하나를 `output`(`-` 이면 표준 출력)으로 받는다.
 /// 옵션(`extra` 포함)은 모두 `--` 앞에 둔다. `--` 뒤의 인자는 전부 주소로 해석된다.
+#[allow(clippy::too_many_arguments)]
 fn ytdlp_command(
     ytdlp: &YtDlp,
     ffmpeg: &FfmpegTools,
     video: &UrlVideo,
     auth: &UrlAuth,
     url: &str,
+    work: &Path,
     output: &Path,
     extra: &[&str],
 ) -> Command {
     let mut y = ytdlp.command();
+    use_temp(&mut y, work);
     y.args(["--quiet", "--no-part", "--socket-timeout", "30", "-f", "bestaudio/best", "-o"]).arg(output).args(extra);
     if let Some(dir) = ffmpeg.ffmpeg_path().parent() {
         y.arg("--ffmpeg-location").arg(dir); // HLS 등에서 yt-dlp 가 쓰는 ffmpeg
@@ -110,7 +113,7 @@ fn ytdlp_command(
         }
     }
     // 사용자 입력(URL)은 항상 `--` 뒤에 별도 인자로 → 옵션으로 해석될 수 없음
-    y.args(auth.args()).args(video.request.args()).arg("--").arg(url);
+    y.args(auth.args(work)).args(video.request.args()).arg("--").arg(url);
     y
 }
 
@@ -138,7 +141,8 @@ pub(super) fn pipe_extract(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(f32),
 ) -> Result<PipeOutcome, UrlError> {
-    let mut ychild = ytdlp_command(ytdlp, ffmpeg, video, auth, url, Path::new("-"), &[])
+    let work = TempDir::new_in(out_wav.parent().unwrap_or_else(|| Path::new(".")), "url")?;
+    let mut ychild = ytdlp_command(ytdlp, ffmpeg, video, auth, url, work.path(), Path::new("-"), &[])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -214,7 +218,7 @@ fn file_extract(
         "--progress-template",
         "download:MT %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s",
     ];
-    let mut ychild = ytdlp_command(ytdlp, ffmpeg, video, auth, url, &work.path().join("media.%(ext)s"), &progress_args)
+    let mut ychild = ytdlp_command(ytdlp, ffmpeg, video, auth, url, work.path(), &work.path().join("media.%(ext)s"), &progress_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -379,7 +383,7 @@ fn last_line(stderr: &[u8]) -> String {
 }
 
 /// 다른 스레드에서 PID 로 프로세스를 종료한다 (Child 를 공유하지 않기 위해).
-fn terminate(pid: u32) {
+pub(super) fn terminate(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

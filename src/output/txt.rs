@@ -23,8 +23,25 @@ pub fn save_txt(output_dir: &Path, input: &Path, transcript: &Transcript) -> Res
     save_txt_named(output_dir, &stem, transcript)
 }
 
+/// 저장 폴더에 파일을 만들 수 있는지 (오래 걸리는 변환을 시작하기 전에 확인)
+pub fn check_writable(dir: &Path) -> Result<(), OutputError> {
+    std::fs::create_dir_all(dir).map_err(|e| OutputError::io(dir, e))?;
+    let probe = dir.join(format!(".mediatranscriber-{}.tmp", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|e| OutputError::io(dir, e))?;
+    std::fs::remove_file(&probe).map_err(|e| OutputError::io(dir, e))
+}
+
+/// 결과를 저장한다. 변환하는 동안 저장 폴더를 쓸 수 없게 됐으면 앱 데이터 폴더에라도 남긴다.
+pub fn save_result(output_dir: &Path, stem: &str, transcript: &Transcript) -> Result<PathBuf, OutputError> {
+    let result = save_txt_named(output_dir, stem, transcript);
+    let Err(OutputError::Io { source, .. }) = &result else { return result };
+    tracing::error!(error = %source, "저장 폴더에 쓸 수 없어 앱 데이터 폴더에 저장");
+    let Some(paths) = crate::config::AppPaths::resolve() else { return result };
+    save_txt_named(&paths.rescue_dir, stem, transcript).or(result)
+}
+
 /// 결과 이름(확장자 제외)을 직접 지정해 저장한다 (URL 영상은 제목 기반).
-pub fn save_txt_named(output_dir: &Path, stem: &str, transcript: &Transcript) -> Result<PathBuf, OutputError> {
+fn save_txt_named(output_dir: &Path, stem: &str, transcript: &Transcript) -> Result<PathBuf, OutputError> {
     if transcript.is_empty() {
         return Err(OutputError::EmptyResult);
     }
@@ -66,6 +83,16 @@ mod tests {
             segments: vec![Segment { start: Duration::ZERO, end: Duration::from_secs(1), text: text.to_owned() }],
             language: Some("ko".to_owned()),
         }
+    }
+
+    #[test]
+    fn unwritable_folder_is_detected_before_starting() {
+        let dir = std::env::temp_dir().join(format!("media_transcriber_probe_{}", std::process::id()));
+        assert!(check_writable(&dir.join("새 폴더")).is_ok());
+        assert_eq!(std::fs::read_dir(dir.join("새 폴더")).expect("dir").count(), 0, "확인용 파일이 남음");
+        std::fs::write(dir.join("파일"), b"x").expect("write");
+        assert!(check_writable(&dir.join("파일")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

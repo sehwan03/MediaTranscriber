@@ -267,6 +267,16 @@ pub fn refine_hls(videos: &mut Vec<UrlVideo>, cancel: &std::sync::atomic::Atomic
         }
         if text.contains("#EXT-X-STREAM-INF") {
             variants.extend(hls_variants(&text, &direct.url));
+            // 화질별 목록 하나를 열어 생방송인지 본다
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+            let media = first.and_then(|l| reqwest::Url::parse(&direct.url).ok()?.join(l).ok()).and_then(|url| {
+                let mut one = direct.clone();
+                one.url = url.into();
+                fetch_playlist(&http, &one)
+            });
+            v.is_live = media.is_some_and(|m| hls_is_live(&m));
+        } else {
+            v.is_live = hls_is_live(&text);
         }
     }
     if !variants.is_empty() {
@@ -289,6 +299,11 @@ fn fetch_playlist(http: &reqwest::blocking::Client, direct: &DirectMedia) -> Opt
     }
     let text = resp.text().ok()?;
     text.trim_start().starts_with("#EXTM3U").then_some(text)
+}
+
+/// 끝 표시가 없는 목록은 계속 늘어나는 생방송이다 (받으면 방송이 끝날 때까지 끝나지 않는다)
+pub fn hls_is_live(text: &str) -> bool {
+    text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST") && !text.contains("#EXT-X-PLAYLIST-TYPE:VOD")
 }
 
 /// DRM 방식 암호화 표시가 있는지 (일반 AES-128 은 표준 암호화라 DRM 이 아니다)
@@ -441,6 +456,9 @@ mod tests {
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n720p/index.m3u8?t=1\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"audio/en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nhttps://other.example/360p.m3u8\n";
         let v = hls_variants(master, "https://cdn.example/v/master.m3u8?sig=9");
         assert_eq!(v, ["https://cdn.example/v/720p/index.m3u8", "https://cdn.example/v/audio/en.m3u8", "https://other.example/360p.m3u8"]);
+        assert!(hls_is_live("#EXTM3U\n#EXTINF:6,\na.ts\n"));
+        assert!(!hls_is_live("#EXTM3U\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n"));
+        assert!(!hls_is_live("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n"));
         assert!(!hls_has_drm("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n"));
         assert!(hls_has_drm("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n"));
     }

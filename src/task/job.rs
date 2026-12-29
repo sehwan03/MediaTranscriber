@@ -20,6 +20,8 @@ pub enum JobEngine {
     Local { model: WhisperModel, model_path: PathBuf },
     /// 사용자가 전송에 동의한 Cloud 작업. 키는 작업이 끝나면 메모리에서 지워진다.
     Cloud { settings: CloudSettings, api_key: ApiKey },
+    /// 사용자가 앱 안 브라우저의 Colab 노트북에서 변환한다.
+    Colab { link: Arc<super::colab::ColabLink>, temp_dir: PathBuf },
 }
 
 /// URL 영상 작업 정보 (선택한 영상 하나)
@@ -46,6 +48,7 @@ pub struct TranscribeJob {
 
 /// 로컬 처리 성능 측정 요청.
 pub struct BenchmarkJob {
+    pub language: crate::config::Language,
     pub model: WhisperModel,
     pub model_path: PathBuf,
     /// 실제 음성 샘플로 쓸 파일 (앞 30초). 없으면 합성 신호 사용.
@@ -60,6 +63,8 @@ pub enum Stage {
     Decoding,
     Transcribing,
     Uploading,
+    /// Colab 노트북의 결과를 기다리는 중 (진행률 없음)
+    Colab,
     Saving,
 }
 
@@ -71,6 +76,7 @@ impl Stage {
             Self::Decoding => "오디오 추출 중",
             Self::Transcribing => "인식 중",
             Self::Uploading => "업로드·인식 중",
+            Self::Colab => "Colab 대기 중",
             Self::Saving => "저장 중",
         }
     }
